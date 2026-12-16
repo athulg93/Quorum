@@ -1,0 +1,822 @@
+{
+  "version": 1,
+  "rooms": [
+    {
+      "id": "room_product_validation",
+      "title": "Startup Validation Roundtable",
+      "description": "Evaluate a local-first developer sync engine across product, business economics, and adversarial critique under neutral human conducting.",
+      "mode": "manual_conductor",
+      "customWorkflowId": "wf_product_validation",
+      "sharedContext": "Evaluating a local-first CRDT sync CLI + optional zero-knowledge encrypted relay for small engineering teams ($18/seat/month target). Ground feedback in specs/startup-validation-brief.md.",
+      "attachedWorkspaceFiles": [
+        "specs/startup-validation-brief.md"
+      ],
+      "runState": "idle",
+      "createdAt": "2026-12-15T07:51:37.347Z",
+      "updatedAt": "2026-12-15T07:59:37.347Z",
+      "agents": [
+        {
+          "id": "ag_maya",
+          "name": "Maya",
+          "role": "Product Manager",
+          "customInstructions": "Focus on user workflow friction, sharp wedge positioning, and measurable adoption signals. Be concrete and concise.",
+          "adapterId": "adapter_gemini_sdk",
+          "model": "gemini-4-hydrogen",
+          "permissions": {
+            "canReadWorkspace": true,
+            "canProposeEdits": false,
+            "canRequestCommands": false,
+            "requiresApproval": true
+          },
+          "sessionId": "sess_maya_01",
+          "individualContext": "Prioritize developer ergonomics and time-to-first-value under 5 minutes."
+        },
+        {
+          "id": "ag_devon",
+          "name": "Devon",
+          "role": "Business Analyst",
+          "customInstructions": "Analyze willingness to pay, unit economics, open-core monetization tension, and realistic distribution channels.",
+          "adapterId": "adapter_manual_relay",
+          "model": "human-relay",
+          "permissions": {
+            "canReadWorkspace": true,
+            "canProposeEdits": false,
+            "canRequestCommands": false,
+            "requiresApproval": true
+          },
+          "sessionId": "sess_devon_01",
+          "individualContext": "Benchmark against Git-based tools, Linear, and self-hosted developer utilities."
+        },
+        {
+          "id": "ag_soren",
+          "name": "Soren",
+          "role": "Critic",
+          "customInstructions": "Act as a rigorous skeptical reviewer. Expose unvalidated assumptions, hidden retention risks, and distribution traps.",
+          "adapterId": "adapter_gemini_sdk",
+          "model": "gemini-4-hydrogen",
+          "permissions": {
+            "canReadWorkspace": true,
+            "canProposeEdits": false,
+            "canRequestCommands": false,
+            "requiresApproval": true
+          },
+          "sessionId": "sess_soren_01",
+          "individualContext": "Always demand falsifiable experiments rather than optimistic hand-waving."
+        }
+      ],
+      "turnQueue": [
+        {
+          "id": "qt_seed_1",
+          "type": "agent",
+          "agentId": "ag_soren",
+          "label": "Soren (Critic) — Challenge pricing & Git replacement assumption",
+          "directive": "Challenge Maya’s positioning and stress-test whether teams actually experience enough pain with Git to pay $18/seat."
+        },
+        {
+          "id": "qt_seed_2",
+          "type": "agent",
+          "agentId": "ag_devon",
+          "label": "Devon (Business Analyst) — Relay commercial model check",
+          "directive": "Using Manual Relay (or switch Devon’s adapter in the right panel), evaluate the open-core conversion funnel and pricing tiers."
+        }
+      ],
+      "messages": [
+        {
+          "id": "msg_pv_1",
+          "roomId": "room_product_validation",
+          "senderType": "human",
+          "senderId": "human_conductor",
+          "senderName": "You (Conductor)",
+          "roundLabel": "Opening Brief",
+          "content": "We want to validate the startup brief in `specs/startup-validation-brief.md`. Maya, start by framing the sharpest wedge and what user behavior proves demand before we let Soren challenge the assumptions.",
+          "createdAt": "2026-12-15T07:51:37.347Z",
+          "status": "complete",
+          "attachedFiles": [
+            "specs/startup-validation-brief.md"
+          ]
+        },
+        {
+          "id": "msg_pv_2",
+          "roomId": "room_product_validation",
+          "senderType": "agent",
+          "senderId": "ag_maya",
+          "senderName": "Maya",
+          "role": "Product Manager",
+          "adapterId": "adapter_gemini_sdk",
+          "adapterName": "Gemini SDK Adapter (Optional)",
+          "model": "gemini-4-hydrogen",
+          "roundLabel": "Conductor Turn 1",
+          "content": "### Recommended Wedge: Live Working-State Sync (Not a Git Replacement)\n\nPositioning against Git creates unnecessary friction—developers trust Git for immutable history. The real underserved gap is **ephemeral working state**: local agent sessions, scratch specs, environment notes, and work-in-progress decisions across laptops.\n\n**Strongest validation criteria:**\n1. **Repeat weekly pulls**: At least 3 teammates syncing non-committed workspace state 4+ times/week.\n2. **Zero-config onboarding**: First encrypted peer sync succeeds in under 3 minutes without creating a cloud org.\n3. **Clear paid boundary**: Individuals use local CLI free forever; teams pay for encrypted relay availability, SSO, and audit exports.\n\nNext, I recommend handing this to **Soren** to attack the $18/seat willingness-to-pay assumption and the zero-knowledge relay operational burden.",
+          "artifactId": "art_validation_brief",
+          "createdAt": "2026-12-15T07:55:37.347Z",
+          "status": "complete",
+          "usage": {
+            "inputTokens": 318,
+            "outputTokens": 174,
+            "durationMs": 1180
+          }
+        }
+      ]
+    },
+    {
+      "id": "room_payment_arch",
+      "title": "Payment Gateway Architecture & Review",
+      "description": "Design, security-audit, and gate implementation of an idempotent checkout charge service with sandboxed workspace diffs.",
+      "mode": "human_in_the_loop",
+      "customWorkflowId": "wf_software_delivery",
+      "sharedContext": "Review architecture/payment-gateway-rfc.md and harden src/payment/idempotency.ts against concurrent retry race conditions and stale leases.",
+      "attachedWorkspaceFiles": [
+        "architecture/payment-gateway-rfc.md",
+        "src/payment/idempotency.ts"
+      ],
+      "runState": "awaiting_approval",
+      "createdAt": "2026-12-15T07:51:37.347Z",
+      "updatedAt": "2026-12-15T08:03:37.347Z",
+      "agents": [
+        {
+          "id": "ag_elena",
+          "name": "Elena",
+          "role": "Software Architect",
+          "customInstructions": "Design clean, failure-tolerant distributed systems with explicit state transitions and clear invariants.",
+          "adapterId": "adapter_gemini_sdk",
+          "model": "gemini-4-hydrogen",
+          "permissions": {
+            "canReadWorkspace": true,
+            "canProposeEdits": true,
+            "canRequestCommands": false,
+            "requiresApproval": true
+          },
+          "sessionId": "sess_elena_01",
+          "individualContext": "Optimize for transactional clarity and zero double-charges.",
+          "isSupervisor": true
+        },
+        {
+          "id": "ag_marcus",
+          "name": "Marcus",
+          "role": "Security Reviewer",
+          "customInstructions": "Identify concurrency bugs, replay vulnerabilities, timing side channels, and unhandled upstream timeouts.",
+          "adapterId": "adapter_codex_acp",
+          "model": "codex-default",
+          "permissions": {
+            "canReadWorkspace": true,
+            "canProposeEdits": false,
+            "canRequestCommands": false,
+            "requiresApproval": true
+          },
+          "sessionId": "sess_marcus_01",
+          "individualContext": "Check lease expiry, constant-time hash checks, and idempotency key scoping per tenant."
+        },
+        {
+          "id": "ag_kenji",
+          "name": "Kenji",
+          "role": "Developer",
+          "customInstructions": "Write minimal, idiomatic TypeScript implementations that strictly satisfy approved architectural constraints.",
+          "adapterId": "adapter_gemini_sdk",
+          "model": "gemini-4-hydrogen",
+          "permissions": {
+            "canReadWorkspace": true,
+            "canProposeEdits": true,
+            "canRequestCommands": true,
+            "requiresApproval": true
+          },
+          "sessionId": "sess_kenji_01",
+          "individualContext": "Produce clean code blocks ready for approval-gated workspace application."
+        }
+      ],
+      "turnQueue": [
+        {
+          "id": "qt_arch_next",
+          "type": "agent",
+          "agentId": "ag_kenji",
+          "label": "Kenji (Developer) — Write unit test suite after gate approval",
+          "directive": "Generate unit tests covering concurrent in-flight lock contention, lease expiry, and payload mismatch conflicts."
+        }
+      ],
+      "messages": [
+        {
+          "id": "msg_arch_1",
+          "roomId": "room_payment_arch",
+          "senderType": "human",
+          "senderId": "human_conductor",
+          "senderName": "You (Conductor)",
+          "roundLabel": "Requirement",
+          "content": "Audit `src/payment/idempotency.ts` against `architecture/payment-gateway-rfc.md`. Elena, propose the state-machine upgrade; Marcus, flag any race conditions before we approve writing code.",
+          "createdAt": "2026-12-15T07:51:37.347Z",
+          "status": "complete",
+          "attachedFiles": [
+            "architecture/payment-gateway-rfc.md",
+            "src/payment/idempotency.ts"
+          ]
+        },
+        {
+          "id": "msg_arch_2",
+          "roomId": "room_payment_arch",
+          "senderType": "agent",
+          "senderId": "ag_elena",
+          "senderName": "Elena",
+          "role": "Software Architect",
+          "adapterId": "adapter_gemini_sdk",
+          "adapterName": "Gemini SDK Adapter (Optional)",
+          "model": "gemini-4-hydrogen",
+          "roundLabel": "Step 1 · Architecture",
+          "content": "### State-Machine Hardening Proposal\n\nThe current `resolveIdempotencyKey` helper performs a read-only check and returns `replay` even when an existing record is still `in_flight`, which breaks concurrent retries.\n\n**Proposed contract changes:**\n- Scope every idempotency key by `tenantId` to prevent cross-tenant collisions.\n- Add explicit `in_flight` handling returning `retry_later` (HTTP `409` or `425`) while a valid `leaseExpiresAt` lock is active.\n- Require reconciliation when `status === 'in_flight'` and `leaseExpiresAt` has elapsed rather than blindly re-charging.",
+          "createdAt": "2026-12-15T07:55:37.347Z",
+          "status": "complete"
+        },
+        {
+          "id": "msg_arch_3",
+          "roomId": "room_payment_arch",
+          "senderType": "agent",
+          "senderId": "ag_marcus",
+          "senderName": "Marcus",
+          "role": "Security Reviewer",
+          "adapterId": "adapter_codex_acp",
+          "adapterName": "OpenAI Codex (ACP / CLI)",
+          "model": "codex-default",
+          "roundLabel": "Step 2 · Security Review",
+          "content": "### Security & Concurrency Audit Findings\n\n1. **Tenant isolation (Required):** Composite key `${tenantId}:${key}` must be enforced before lookup so an attacker cannot probe another merchant's idempotency keys.\n2. **Stale lease take-over:** Returning `reconcile_upstream` when a lease expires avoids both deadlocks and duplicate charges.\n3. **Human Gate Requested:** I've attached a proposed hardened revision for `src/payment/idempotency.ts`. Execution is paused pending your approval before writing to the sandboxed workspace.",
+          "artifactId": "art_idempotency_impl",
+          "createdAt": "2026-12-15T08:03:37.347Z",
+          "status": "complete"
+        }
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "id": "wf_product_validation",
+      "name": "Startup Idea Validation Roundtable",
+      "description": "Product Manager frames the opportunity, Business Analyst evaluates unit economics, Critical Reviewer challenges core assumptions, followed by a human review checkpoint and synthesis.",
+      "createdAt": "2026-12-15T08:09:37.348Z",
+      "isBuiltIn": true,
+      "steps": [
+        {
+          "id": "step_pv_1",
+          "label": "Frame Problem & Wedge",
+          "targetRole": "Product Manager",
+          "executionType": "sequential",
+          "directive": "Define the target user pain point, initial wedge, and measurable success criteria.",
+          "requireHumanApproval": false
+        },
+        {
+          "id": "step_pv_2",
+          "label": "Market & Unit Economics",
+          "targetRole": "Business Analyst",
+          "executionType": "sequential",
+          "directive": "Evaluate pricing power, willingness to pay, competitive moat, and distribution channels.",
+          "requireHumanApproval": false
+        },
+        {
+          "id": "step_pv_3",
+          "label": "Adversarial Assumption Audit",
+          "targetRole": "Critic",
+          "executionType": "sequential",
+          "directive": "Challenge the weakest 3 assumptions from prior turns and propose falsifiable validation experiments.",
+          "requireHumanApproval": true,
+          "stoppingCondition": "Human reviews key risks before final synthesis"
+        },
+        {
+          "id": "step_pv_4",
+          "label": "Decision Brief Synthesis",
+          "targetRole": "Product Manager",
+          "executionType": "sequential",
+          "directive": "Synthesize agreements, unresolved disagreements, and a 2-week validation checklist as a structured brief.",
+          "requireHumanApproval": false
+        }
+      ]
+    },
+    {
+      "id": "wf_software_delivery",
+      "name": "Architecture, Review & Gated Implementation",
+      "description": "Software Architect proposes a design, Security Reviewer audits threats, Human approves the design gate, Developer implements code, and Security Reviewer performs final verification.",
+      "createdAt": "2026-12-15T08:09:37.348Z",
+      "isBuiltIn": true,
+      "steps": [
+        {
+          "id": "step_sd_1",
+          "label": "Architecture Proposal",
+          "targetRole": "Software Architect",
+          "executionType": "sequential",
+          "directive": "Draft a clear technical architecture with interfaces, failure modes, and data boundaries.",
+          "requireHumanApproval": false
+        },
+        {
+          "id": "step_sd_2",
+          "label": "Security & Edge-Case Review",
+          "targetRole": "Security Reviewer",
+          "executionType": "sequential",
+          "directive": "Audit the architecture for race conditions, auth boundaries, and operational risks.",
+          "requireHumanApproval": true,
+          "stoppingCondition": "Human approves architecture before implementation begins"
+        },
+        {
+          "id": "step_sd_3",
+          "label": "Scoped Implementation",
+          "targetRole": "Developer",
+          "executionType": "sequential",
+          "directive": "Implement the approved design in clean, well-typed code with unit test cases.",
+          "requireHumanApproval": true,
+          "stoppingCondition": "Human approves code artifact before writing to sandbox workspace"
+        }
+      ]
+    },
+    {
+      "id": "wf_parallel_audit",
+      "name": "Parallel Multi-Lens Review",
+      "description": "Dispatches a single prompt concurrently across every role in the room without cross-contamination, producing independent assessments.",
+      "createdAt": "2026-12-15T08:09:37.348Z",
+      "isBuiltIn": true,
+      "steps": [
+        {
+          "id": "step_pa_1",
+          "label": "Independent Parallel Assessment",
+          "targetRole": "All Agents",
+          "executionType": "parallel",
+          "directive": "Provide an independent evaluation strictly from your assigned role and constraints.",
+          "requireHumanApproval": false
+        }
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art_validation_brief",
+      "roomId": "room_product_validation",
+      "title": "Local-First Sync Positioning Brief",
+      "type": "decision_brief",
+      "language": "markdown",
+      "authorName": "Maya",
+      "authorRole": "Product Manager",
+      "version": 1,
+      "targetWorkspacePath": "specs/positioning-brief.md",
+      "createdAt": "2026-12-15T07:55:37.347Z",
+      "content": "# Local-First Sync Positioning Brief\n\n## Core Wedge\nSynchronize ephemeral developer working state (agent transcripts, scratch specs, design notes) across machines in under 3 minutes without competing with Git history.\n\n## Open Questions for Review\n- Will small engineering teams pay $18/seat/month for encrypted relay + SSO?\n- What is the minimum viable open-source CLI experience that drives organic team upgrades?\n"
+    },
+    {
+      "id": "art_idempotency_impl",
+      "roomId": "room_payment_arch",
+      "title": "Hardened Tenant-Scoped Idempotency Resolver",
+      "type": "code",
+      "language": "typescript",
+      "authorName": "Marcus",
+      "authorRole": "Security Reviewer",
+      "version": 1,
+      "targetWorkspacePath": "src/payment/idempotency.ts",
+      "createdAt": "2026-12-15T08:03:37.347Z",
+      "content": "export interface IdempotencyRecord {\n  tenantId: string;\n  key: string;\n  requestHash: string;\n  status: 'in_flight' | 'completed' | 'failed';\n  leaseExpiresAt?: string;\n  responseStatus?: number;\n  responseBody?: string;\n  createdAt: string;\n}\n\nexport type IdempotencyDecision =\n  | { action: 'proceed'; compositeKey: string }\n  | { action: 'replay'; record: IdempotencyRecord }\n  | { action: 'conflict'; reason: 'payload_mismatch' | 'in_flight_locked'; record: IdempotencyRecord }\n  | { action: 'reconcile_upstream'; record: IdempotencyRecord };\n\nexport async function resolveIdempotencyKey(\n  tenantId: string,\n  key: string,\n  requestHash: string,\n  lookup: (compositeKey: string) => Promise<IdempotencyRecord | null>,\n  now: Date = new Date()\n): Promise<IdempotencyDecision> {\n  const compositeKey = `${tenantId}:${key}`;\n  const existing = await lookup(compositeKey);\n  if (!existing) {\n    return { action: 'proceed', compositeKey };\n  }\n  if (existing.requestHash !== requestHash) {\n    return { action: 'conflict', reason: 'payload_mismatch', record: existing };\n  }\n  if (existing.status === 'in_flight') {\n    const expired = existing.leaseExpiresAt\n      ? new Date(existing.leaseExpiresAt).getTime() <= now.getTime()\n      : false;\n    return expired\n      ? { action: 'reconcile_upstream', record: existing }\n      : { action: 'conflict', reason: 'in_flight_locked', record: existing };\n  }\n  return { action: 'replay', record: existing };\n}\n"
+    }
+  ],
+  "approvals": [
+    {
+      "id": "apr_payment_gate",
+      "roomId": "room_payment_arch",
+      "requestingAgentId": "ag_marcus",
+      "requestingAgentName": "Marcus (Security Reviewer)",
+      "actionType": "apply_workspace_edit",
+      "title": "Apply tenant-scoped idempotency lock to src/payment/idempotency.ts",
+      "summary": "Adds tenant-scoped composite keys, in-flight lock contention detection, and expired-lease upstream reconciliation before Kenji generates unit tests.",
+      "targetPath": "src/payment/idempotency.ts",
+      "proposedContent": "export interface IdempotencyRecord {\n  tenantId: string;\n  key: string;\n  requestHash: string;\n  status: 'in_flight' | 'completed' | 'failed';\n  leaseExpiresAt?: string;\n  responseStatus?: number;\n  responseBody?: string;\n  createdAt: string;\n}\n\nexport type IdempotencyDecision =\n  | { action: 'proceed'; compositeKey: string }\n  | { action: 'replay'; record: IdempotencyRecord }\n  | { action: 'conflict'; reason: 'payload_mismatch' | 'in_flight_locked'; record: IdempotencyRecord }\n  | { action: 'reconcile_upstream'; record: IdempotencyRecord };\n\nexport async function resolveIdempotencyKey(\n  tenantId: string,\n  key: string,\n  requestHash: string,\n  lookup: (compositeKey: string) => Promise<IdempotencyRecord | null>,\n  now: Date = new Date()\n): Promise<IdempotencyDecision> {\n  const compositeKey = `${tenantId}:${key}`;\n  const existing = await lookup(compositeKey);\n  if (!existing) {\n    return { action: 'proceed', compositeKey };\n  }\n  if (existing.requestHash !== requestHash) {\n    return { action: 'conflict', reason: 'payload_mismatch', record: existing };\n  }\n  if (existing.status === 'in_flight') {\n    const expired = existing.leaseExpiresAt\n      ? new Date(existing.leaseExpiresAt).getTime() <= now.getTime()\n      : false;\n    return expired\n      ? { action: 'reconcile_upstream', record: existing }\n      : { action: 'conflict', reason: 'in_flight_locked', record: existing };\n  }\n  return { action: 'replay', record: existing };\n}\n",
+      "previousContent": "export interface IdempotencyRecord {\n  key: string;\n  requestHash: string;\n  status: 'in_flight' | 'completed' | 'failed';\n  responseStatus?: number;\n  responseBody?: string;\n  createdAt: string;\n}\n\nexport async function resolveIdempotencyKey(\n  key: string,\n  requestHash: string,\n  lookup: (key: string) => Promise<IdempotencyRecord | null>\n): Promise<{ action: 'proceed' | 'replay' | 'conflict'; record?: IdempotencyRecord }> {\n  const existing = await lookup(key);\n  if (!existing) {\n    return { action: 'proceed' };\n  }\n  if (existing.requestHash !== requestHash) {\n    return { action: 'conflict', record: existing };\n  }\n  return { action: 'replay', record: existing };\n}\n",
+      "status": "pending",
+      "createdAt": "2026-12-15T08:03:37.347Z"
+    }
+  ],
+  "adapters": [
+    {
+      "id": "adapter_manual_relay",
+      "name": "Manual Relay (Neutral)",
+      "provider": "Human / Any External Tool",
+      "runtimeType": "manual_relay",
+      "officialRuntime": "Neutral Human Conductor Bridge",
+      "protocol": "Manual",
+      "description": "Provider-free neutral adapter. Assembles structured room context so you can copy it to any external AI runtime or enter a response directly—zero vendor lock-in.",
+      "defaultModel": "human-relay",
+      "availableModels": [
+        "human-relay",
+        "external-paste"
+      ],
+      "authMode": "none",
+      "status": "ready",
+      "statusDetail": "Always available offline with zero external API keys",
+      "capabilities": {
+        "streaming": false,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": false,
+        "localExecution": true,
+        "byoSubscription": true
+      },
+      "complianceNotes": "100% local and user-directed. Compatible with any external AI subscription without automation or scraping.",
+      "isEnabled": true
+    },
+    {
+      "id": "adapter_ollama",
+      "name": "Ollama Local Runtime",
+      "provider": "Local Models",
+      "runtimeType": "ollama_http",
+      "officialRuntime": "Ollama HTTP API",
+      "protocol": "HTTP",
+      "description": "Connects to a locally running Ollama daemon via its official /api/chat streaming endpoint for private, offline multi-agent execution.",
+      "defaultModel": "llama3.2",
+      "availableModels": [
+        "llama3.2",
+        "qwen2.5-coder:14b",
+        "deepseek-r1:14b",
+        "mistral"
+      ],
+      "endpointUrl": "http://127.0.0.1:11434",
+      "loginCommand": "ollama serve && ollama pull llama3.2",
+      "localBinaryName": "ollama",
+      "officialDocsUrl": "https://ollama.com",
+      "authMode": "none",
+      "status": "unconfigured",
+      "statusDetail": "Point to your local Ollama server (default http://127.0.0.1:11434) and run a health check",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": true,
+        "byoSubscription": true
+      },
+      "complianceNotes": "Uses official Ollama local HTTP API. Runs entirely on user hardware with no cloud dependency.",
+      "isEnabled": true
+    },
+    {
+      "id": "adapter_codex_acp",
+      "name": "OpenAI Codex (ACP / CLI)",
+      "provider": "OpenAI",
+      "runtimeType": "codex_acp",
+      "officialRuntime": "Codex CLI / SDK",
+      "protocol": "ACP / JSON-RPC",
+      "description": "Delegates coding and review tasks to an unmodified local OpenAI Codex runtime over official ACP JSON-RPC or CLI interfaces. Falls back to structured Manual Relay when local binary is absent.",
+      "defaultModel": "codex-default",
+      "availableModels": [
+        "codex-default",
+        "o4-mini-codex",
+        "gpt-5-codex"
+      ],
+      "cliCommand": "codex --json",
+      "loginCommand": "codex login",
+      "localBinaryName": "codex",
+      "officialDocsUrl": "https://developers.openai.com/codex",
+      "authMode": "relay_session",
+      "status": "relay_ready",
+      "statusDetail": "Local \"codex\" CLI not found on this host PATH. Connected in compliant Manual Relay mode so you can run turns in your own OpenAI Codex (ACP / CLI) session.",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": true,
+        "byoSubscription": true
+      },
+      "complianceNotes": "Interacts only with the official unmodified Codex runtime. Never scrapes consumer web UIs or extracts OAuth tokens.",
+      "isEnabled": true,
+      "binaryDetected": false,
+      "connectedAccountLabel": "OpenAI Codex (ACP / CLI) (Relay Session)",
+      "connectedAt": "2026-12-15T08:29:30.274Z"
+    },
+    {
+      "id": "adapter_antigravity_sdk",
+      "name": "Google Antigravity (ACP / SDK)",
+      "provider": "Google",
+      "runtimeType": "antigravity_sdk",
+      "officialRuntime": "Antigravity CLI (agy) / SDK",
+      "protocol": "ACP / JSON-RPC",
+      "description": "Bridges Quorum rooms to an official Google Antigravity runtime via ACP JSON-RPC or SDK sessions while letting Antigravity manage its own auth and limits.",
+      "defaultModel": "antigravity-agent",
+      "availableModels": [
+        "antigravity-agent",
+        "antigravity-fast"
+      ],
+      "cliCommand": "agy acp --stdio",
+      "loginCommand": "agy auth login",
+      "localBinaryName": "agy",
+      "officialDocsUrl": "https://antigravity.google",
+      "authMode": "none",
+      "status": "relay_ready",
+      "statusDetail": "Compliant ACP / JSON-RPC adapter specification active. Copy assembled turn context into your local Antigravity CLI (agy) / SDK session and relay responses cleanly.",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": true,
+        "byoSubscription": true
+      },
+      "complianceNotes": "Delegates tasks through official Antigravity runtime interfaces without reusing tokens or bypassing subscription limits.",
+      "isEnabled": true
+    },
+    {
+      "id": "adapter_claude_code",
+      "name": "Anthropic Claude Code (Headless / ACP)",
+      "provider": "Anthropic",
+      "runtimeType": "claude_code_headless",
+      "officialRuntime": "Claude Code CLI / Agent SDK",
+      "protocol": "CLI / JSON",
+      "description": "Integrates Anthropic Claude Code using its official headless JSON stream (`claude -p --output-format stream-json`) or ACP wrapper with scoped workspace permissions.",
+      "defaultModel": "claude-sonnet",
+      "availableModels": [
+        "claude-sonnet",
+        "claude-opus"
+      ],
+      "cliCommand": "claude -p --output-format stream-json",
+      "loginCommand": "claude login",
+      "localBinaryName": "claude",
+      "officialDocsUrl": "https://docs.anthropic.com/en/docs/claude-code",
+      "authMode": "none",
+      "status": "relay_ready",
+      "statusDetail": "Local binary not detected in container; ready via structured Manual Relay handoff",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": true,
+        "byoSubscription": true
+      },
+      "complianceNotes": "Uses official Claude Code headless CLI/Agent SDK only. Each runtime manages its own credentials, sessions, and limits.",
+      "isEnabled": true
+    },
+    {
+      "id": "adapter_gemini_sdk",
+      "name": "Gemini API (Direct)",
+      "provider": "Google (API)",
+      "runtimeType": "gemini_sdk",
+      "officialRuntime": "@google/genai Server Adapter",
+      "protocol": "SDK",
+      "description": "Optional interchangeable API adapter powered by the official @google/genai SDK on the local server. Assign to any agent seat for instant live streaming responses—never coupled to core orchestration.",
+      "defaultModel": "gemini-4-hydrogen",
+      "availableModels": [
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite"
+      ],
+      "officialDocsUrl": "https://ai.google.dev/gemini-api/docs",
+      "envVarName": "GEMINI_API_KEY",
+      "authMode": "server_env",
+      "connectedAccountLabel": "Server GEMINI_API_KEY",
+      "status": "ready",
+      "statusDetail": "Connected via server GEMINI_API_KEY secret and ready to stream",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": false,
+        "byoSubscription": false
+      },
+      "complianceNotes": "Official @google/genai SDK invoked strictly server-side. Interchangeable with any other ProviderAdapter.",
+      "isEnabled": true,
+      "binaryDetected": false,
+      "connectedAt": "2026-12-15T08:29:12.348Z"
+    },
+    {
+      "id": "adapter_openai_api",
+      "name": "OpenAI API (Direct)",
+      "provider": "OpenAI (API)",
+      "runtimeType": "openai_api",
+      "officialRuntime": "OpenAI Chat Completions API",
+      "protocol": "HTTP",
+      "description": "Direct server-side OpenAI API streaming with no local Codex CLI required. Authenticates strictly via the server OPENAI_API_KEY environment secret.",
+      "defaultModel": "gpt-4.1-mini",
+      "availableModels": [
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "o4-mini"
+      ],
+      "officialDocsUrl": "https://platform.openai.com/docs",
+      "envVarName": "OPENAI_API_KEY",
+      "authMode": "none",
+      "status": "unconfigured",
+      "statusDetail": "Set OPENAI_API_KEY in Settings > Secrets (or your local .env) to enable direct server-side streaming.",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": false,
+        "byoSubscription": false
+      },
+      "complianceNotes": "Uses official OpenAI REST API strictly from the server. Separate developer API billing; keys never touch the browser.",
+      "isEnabled": true,
+      "binaryDetected": false
+    },
+    {
+      "id": "adapter_anthropic_api",
+      "name": "Anthropic API (Direct)",
+      "provider": "Anthropic (API)",
+      "runtimeType": "anthropic_api",
+      "officialRuntime": "Anthropic Messages API",
+      "protocol": "HTTP",
+      "description": "Direct server-side Anthropic Claude API streaming with no local Claude Code CLI required. Authenticates strictly via the server ANTHROPIC_API_KEY environment secret.",
+      "defaultModel": "claude-sonnet-4-20250514",
+      "availableModels": [
+        "claude-sonnet-4-20250514",
+        "claude-3-7-sonnet-latest",
+        "claude-3-5-haiku-latest"
+      ],
+      "officialDocsUrl": "https://docs.anthropic.com/en/api/messages",
+      "envVarName": "ANTHROPIC_API_KEY",
+      "authMode": "none",
+      "status": "unconfigured",
+      "statusDetail": "Set ANTHROPIC_API_KEY in Settings > Secrets (or your local .env) to enable direct server-side streaming.",
+      "capabilities": {
+        "streaming": true,
+        "persistentSessions": true,
+        "interruptible": true,
+        "approvalRequests": true,
+        "usageReporting": true,
+        "localExecution": false,
+        "byoSubscription": false
+      },
+      "complianceNotes": "Uses official Anthropic Messages API strictly from the server. Separate developer API billing; keys never touch the browser.",
+      "isEnabled": true,
+      "binaryDetected": false
+    }
+  ],
+  "auditEvents": [
+    {
+      "id": "evt_ef27b324c1",
+      "timestamp": "2026-12-15T08:37:02.825Z",
+      "protocol": "ACP",
+      "method": "initialize",
+      "actor": "Anthropic API (Direct)",
+      "summary": "Connected vendor session (none) — Anthropic API (Direct)",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "adapterId": "adapter_anthropic_api",
+          "authMode": "none",
+          "localBinaryDetected": false
+        }
+      }
+    },
+    {
+      "id": "evt_8a51044b04",
+      "timestamp": "2026-12-15T08:37:02.810Z",
+      "protocol": "ACP",
+      "method": "initialize",
+      "actor": "OpenAI API (Direct)",
+      "summary": "Connected vendor session (none) — OpenAI API (Direct)",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "adapterId": "adapter_openai_api",
+          "authMode": "none",
+          "localBinaryDetected": false
+        }
+      }
+    },
+    {
+      "id": "evt_c6bebfcdc3",
+      "timestamp": "2026-12-15T08:29:30.274Z",
+      "protocol": "ACP",
+      "method": "initialize",
+      "actor": "OpenAI Codex (ACP / CLI)",
+      "summary": "Connected vendor session (relay_session) — OpenAI Codex (ACP / CLI) (Relay Session)",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "adapterId": "adapter_codex_acp",
+          "authMode": "relay_session",
+          "localBinaryDetected": false
+        }
+      }
+    },
+    {
+      "id": "evt_2272381175",
+      "timestamp": "2026-12-15T08:29:26.372Z",
+      "protocol": "ACP",
+      "method": "initialize",
+      "actor": "OpenAI Codex (ACP / CLI)",
+      "summary": "Connected vendor session (relay_session) — OpenAI Codex (ACP / CLI) (My Account Relay)",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "adapterId": "adapter_codex_acp",
+          "authMode": "relay_session",
+          "localBinaryDetected": false
+        }
+      }
+    },
+    {
+      "id": "evt_96bee2548d",
+      "timestamp": "2026-12-15T08:29:12.348Z",
+      "protocol": "ACP",
+      "method": "initialize",
+      "actor": "Gemini SDK Adapter (Optional)",
+      "summary": "Connected vendor session (server_env) — Server Environment Secret",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "adapterId": "adapter_gemini_sdk",
+          "authMode": "server_env",
+          "localBinaryDetected": false
+        }
+      }
+    },
+    {
+      "id": "evt_550aca2757",
+      "timestamp": "2026-12-15T08:16:56.674Z",
+      "protocol": "ACP",
+      "method": "initialize",
+      "actor": "Google Antigravity (ACP / SDK)",
+      "summary": "Capability & health check: relay_ready — Compliant ACP / JSON-RPC adapter specification active. Copy assembled turn context into your local Antigravity CLI (agy) / SDK session and relay responses cleanly.",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "result": {
+          "status": "relay_ready",
+          "capabilities": {
+            "streaming": true,
+            "persistentSessions": true,
+            "interruptible": true,
+            "approvalRequests": true,
+            "usageReporting": true,
+            "localExecution": true,
+            "byoSubscription": true
+          }
+        }
+      }
+    },
+    {
+      "id": "evt_seed_1",
+      "roomId": "room_payment_arch",
+      "timestamp": "2026-12-15T07:55:37.347Z",
+      "protocol": "ACP",
+      "method": "session/prompt",
+      "actor": "Core Orchestrator",
+      "summary": "Dispatched Step 1 turn to Elena (Software Architect)",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "sess_elena_01",
+          "mode": "human_in_the_loop",
+          "role": "Software Architect"
+        }
+      }
+    },
+    {
+      "id": "evt_seed_2",
+      "roomId": "room_payment_arch",
+      "timestamp": "2026-12-15T08:03:37.347Z",
+      "protocol": "ACP",
+      "method": "session/request_permission",
+      "actor": "Marcus (Security Reviewer)",
+      "summary": "Paused room run awaiting human approval to modify src/payment/idempotency.ts",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "session/request_permission",
+        "params": {
+          "approvalId": "apr_payment_gate",
+          "action": "workspace.writeFile",
+          "targetPath": "src/payment/idempotency.ts"
+        }
+      }
+    },
+    {
+      "id": "evt_seed_3",
+      "roomId": "room_product_validation",
+      "timestamp": "2026-12-15T08:09:37.347Z",
+      "protocol": "A2A",
+      "method": "agentCard.published",
+      "actor": "Quorum Room Registry",
+      "summary": "Published neutral Agent Cards for 3 participants in Startup Validation Roundtable",
+      "payload": {
+        "roomId": "room_product_validation",
+        "participants": [
+          "Maya (Product Manager)",
+          "Devon (Business Analyst)",
+          "Soren (Critic)"
+        ],
+        "orchestrationMode": "manual_conductor"
+      }
+    }
+  ],
+  "customRoles": [
+    "Solutions Architect",
+    "DevOps Engineer",
+    "Technical Writer"
+  ],
+  "preferences": {
+    "defaultMode": "manual_conductor",
+    "autoExtractArtifacts": true,
+    "requireWorkspaceApproval": true,
+    "showProtocolEnvelopes": true
+  }
+}

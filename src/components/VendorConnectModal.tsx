@@ -1,0 +1,430 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  LogIn,
+  LogOut,
+  Server,
+  ShieldCheck,
+  Terminal,
+  X,
+} from 'lucide-react';
+import type { ProviderAdapterConfig, Room } from '../shared/types';
+
+interface VendorConnectModalProps {
+  isOpen: boolean;
+  initialAdapterId?: string | null;
+  adapters: ProviderAdapterConfig[];
+  activeRoom: Room | null;
+  onClose: () => void;
+  onConnect: (
+    adapterId: string,
+    mode: 'native_runtime' | 'relay_session' | 'server_env',
+    accountLabel?: string
+  ) => Promise<{ binaryDetected?: boolean }>;
+  onDisconnect: (adapterId: string) => Promise<void>;
+  onAssignToAgent: (agentId: string, adapterId: string) => Promise<void>;
+}
+
+function isDirectApiAdapter(ad: ProviderAdapterConfig): boolean {
+  return (
+    ad.runtimeType === 'openai_api' ||
+    ad.runtimeType === 'anthropic_api' ||
+    ad.runtimeType === 'gemini_sdk'
+  );
+}
+
+export function VendorConnectModal({
+  isOpen,
+  initialAdapterId,
+  adapters,
+  activeRoom,
+  onClose,
+  onConnect,
+  onDisconnect,
+  onAssignToAgent,
+}: VendorConnectModalProps) {
+  const selectableVendors = adapters.filter((a) => a.runtimeType !== 'manual_relay');
+  const localRuntimes = selectableVendors.filter((a) => !isDirectApiAdapter(a));
+  const cloudApis = selectableVendors.filter((a) => isDirectApiAdapter(a));
+
+  const [selectedId, setSelectedId] = useState<string>(
+    initialAdapterId && selectableVendors.some((a) => a.id === initialAdapterId)
+      ? initialAdapterId
+      : selectableVendors[0]?.id ?? ''
+  );
+  const [accountLabel, setAccountLabel] = useState('');
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [busyMode, setBusyMode] = useState<'native' | 'relay' | 'disconnect' | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [assignedAgentId, setAssignedAgentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen && initialAdapterId && selectableVendors.some((a) => a.id === initialAdapterId)) {
+      setSelectedId(initialAdapterId);
+      setFeedback(null);
+    }
+  }, [isOpen, initialAdapterId]);
+
+  const selected =
+    selectableVendors.find((a) => a.id === selectedId) ?? selectableVendors[0] ?? null;
+
+  useEffect(() => {
+    if (selected) {
+      setAccountLabel(selected.connectedAccountLabel ?? '');
+      setFeedback(null);
+    }
+  }, [selected?.id]);
+
+  if (!isOpen || !selected) return null;
+
+  const isConnected = selected.status === 'ready' || selected.status === 'relay_ready';
+  const isApiMode = isDirectApiAdapter(selected);
+
+  const handleCopyCommand = async () => {
+    if (!selected.loginCommand) return;
+    try {
+      await navigator.clipboard.writeText(selected.loginCommand);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleConnect = async (mode: 'native_runtime' | 'relay_session' | 'server_env') => {
+    setBusyMode(mode === 'native_runtime' ? 'native' : 'relay');
+    setFeedback(null);
+    try {
+      const res = await onConnect(selected.id, mode, accountLabel.trim() || undefined);
+      if (mode === 'server_env') {
+        setFeedback(
+          `Checked server environment for ${selected.envVarName ?? 'API key'}.`
+        );
+      } else if (mode === 'native_runtime' && !res.binaryDetected && selected.localBinaryName) {
+        setFeedback(
+          `The "${selected.localBinaryName}" CLI wasn't detected on this host PATH, so Quorum activated a compliant Relay Session for ${selected.name}. Install and run "${selected.loginCommand}" on your own machine when self-hosting locally, or choose a Direct Cloud API adapter instead.`
+        );
+      } else {
+        setFeedback(`Connected ${selected.name} session.`);
+      }
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setBusyMode('disconnect');
+    setFeedback(null);
+    try {
+      await onDisconnect(selected.id);
+      setAccountLabel('');
+      setFeedback(`Signed out and disconnected ${selected.name}.`);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const statusLabel = (ad: ProviderAdapterConfig) => {
+    if (ad.status === 'ready') return { text: 'Connected', cls: 'text-emerald-700' };
+    if (ad.status === 'relay_ready') return { text: 'Relay Active', cls: 'text-blue-700' };
+    if (ad.status === 'unreachable') return { text: 'Unreachable', cls: 'text-red-700' };
+    return { text: isDirectApiAdapter(ad) ? 'Key Needed' : 'Not Connected', cls: 'text-slate-500' };
+  };
+
+  const renderVendorItem = (ad: ProviderAdapterConfig) => {
+    const st = statusLabel(ad);
+    const active = ad.id === selected.id;
+    return (
+      <button
+        key={ad.id}
+        type="button"
+        onClick={() => setSelectedId(ad.id)}
+        className={`w-full text-left px-3 py-2 rounded-lg border transition-colors cursor-pointer ${
+          active
+            ? 'bg-white border-blue-600 text-slate-900'
+            : 'bg-transparent border-transparent text-slate-700 hover:bg-white/70'
+        }`}
+      >
+        <div className="font-display text-[13px] font-semibold truncate">{ad.name}</div>
+        <div className="mt-0.5 text-[11px] flex items-center gap-1.5">
+          <span className="text-slate-500 truncate">{ad.provider}</span>
+          <span className="text-slate-300" aria-hidden="true">
+            ·
+          </span>
+          <span className={`font-medium whitespace-nowrap ${st.cls}`}>{st.text}</span>
+        </div>
+      </button>
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4">
+      <div className="w-full max-w-3xl max-h-[88vh] flex flex-col bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+        {/* Header */}
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-slate-900">
+              Connect Online Vendors & Runtimes
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Choose between BYO-subscription local official runtimes or direct server-side cloud APIs (no local CLI needed).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer"
+            aria-label="Close vendor sign-in modal"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Two-column body */}
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          {/* Left Vendor Selector grouped by connection type */}
+          <div className="w-64 shrink-0 border-r border-slate-200 bg-slate-50 overflow-y-auto p-3 space-y-4">
+            <div className="space-y-1">
+              <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
+                Direct Cloud APIs (No CLI)
+              </div>
+              {cloudApis.map(renderVendorItem)}
+            </div>
+
+            <div className="space-y-1 pt-2 border-t border-slate-200">
+              <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
+                Local Official Runtimes (BYO Sub)
+              </div>
+              {localRuntimes.map(renderVendorItem)}
+            </div>
+          </div>
+
+          {/* Right Sign-In / Connection Flow */}
+          <div className="flex-1 overflow-y-auto p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    {selected.name}
+                  </h3>
+                  <span className="text-xs text-slate-500">
+                    · {selected.officialRuntime} · {selected.protocol}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  {selected.description}
+                </p>
+              </div>
+              {selected.officialDocsUrl && (
+                <a
+                  href={selected.officialDocsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0"
+                >
+                  <span>Official Docs</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+
+            {/* Active Session Banner if connected */}
+            {isConnected && (
+              <div className="p-3.5 rounded-lg border border-emerald-200 bg-emerald-50/50 flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <div className="text-xs font-semibold text-emerald-800">
+                    {selected.status === 'ready'
+                      ? isApiMode
+                        ? 'Direct Server API Connected'
+                        : 'Active Local Runtime Session'
+                      : 'Active Compliant Relay Session'}
+                  </div>
+                  <div className="text-xs text-slate-700 mt-0.5">
+                    {selected.connectedAccountLabel || selected.name}
+                    {selected.authMode ? ` · ${selected.authMode.replace('_', ' ')}` : ''}
+                  </div>
+                </div>
+                {!isApiMode && (
+                  <button
+                    type="button"
+                    disabled={busyMode !== null}
+                    onClick={() => void handleDisconnect()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white hover:bg-red-50 border border-red-200 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>{busyMode === 'disconnect' ? 'Signing out...' : 'Sign Out'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Compliance explanation */}
+            <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50 flex items-start gap-2.5 text-xs text-slate-600">
+              <ShieldCheck className="w-4 h-4 text-slate-700 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <span className="font-medium text-slate-800">
+                  {isApiMode
+                    ? 'Server-side API key isolation — works without local CLIs'
+                    : 'Native vendor authentication — zero credential scraping'}
+                </span>
+                <p className="leading-relaxed">
+                  {selected.complianceNotes}
+                </p>
+              </div>
+            </div>
+
+            {/* Sign-in / Session Controls */}
+            {isApiMode ? (
+              <div className="p-4 rounded-lg border border-slate-200 bg-white space-y-3">
+                <div className="flex items-center gap-2 text-sm font-display font-semibold text-slate-900">
+                  <Server className="w-4 h-4 text-slate-500" />
+                  <span>Server Environment Configuration</span>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  This adapter streams directly from the official {selected.provider} API on the server—no local CLI installation needed. Set{' '}
+                  <code className="font-mono text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded">
+                    {selected.envVarName}
+                  </code>{' '}
+                  in <strong>Settings &gt; Secrets</strong> (or in your local <code className="font-mono">.env</code> file when self-hosting), then click verify below.
+                </p>
+                <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+                  <span className="font-medium text-slate-800">Current status: </span>
+                  {selected.statusDetail}
+                </div>
+                <button
+                  type="button"
+                  disabled={busyMode !== null}
+                  onClick={() => void handleConnect('server_env')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>
+                    {busyMode === 'relay'
+                      ? 'Checking server secret...'
+                      : `Verify ${selected.envVarName}`}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Session Display Label (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={accountLabel}
+                    onChange={(e) => setAccountLabel(e.target.value)}
+                    placeholder={`e.g., Personal ${selected.name} Subscription`}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                  />
+                </div>
+
+                {/* Method 1: Official Local CLI Sign-In */}
+                <div className="p-4 rounded-lg border border-slate-200 bg-white space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-display font-semibold text-slate-900">
+                    <Terminal className="w-4 h-4 text-slate-500" />
+                    <span>Official Local Runtime Sign-In (BYO Subscription)</span>
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Run the vendor’s official login command in your local terminal so the runtime opens its own browser login and manages your subscription session natively:
+                  </p>
+                  {selected.loginCommand && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-md font-mono text-xs text-slate-800">
+                      <code className="truncate">{selected.loginCommand}</code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCommand()}
+                        className="inline-flex items-center gap-1 text-xs font-sans font-medium text-slate-600 hover:text-slate-900 cursor-pointer shrink-0"
+                      >
+                        {copiedCmd ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 flex-wrap pt-1">
+                    <button
+                      type="button"
+                      disabled={busyMode !== null}
+                      onClick={() => void handleConnect('native_runtime')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <LogIn className="w-3.5 h-3.5" />
+                      <span>
+                        {busyMode === 'native'
+                          ? 'Checking local runtime...'
+                          : `Detect & Connect ${selected.name}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyMode !== null}
+                      onClick={() => void handleConnect('relay_session')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span>
+                        {busyMode === 'relay'
+                          ? 'Activating...'
+                          : 'Use via Manual Relay Now'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {feedback && (
+              <div className="p-3 rounded-lg border border-blue-200 bg-blue-50/50 text-xs text-slate-700 leading-relaxed">
+                {feedback}
+              </div>
+            )}
+
+            {/* Quick Assign to Active Room Agents */}
+            {activeRoom && activeRoom.agents.length > 0 && (
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <div className="text-xs font-semibold text-slate-800">
+                  Assign {selected.name} to a seat in “{activeRoom.title}”
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {activeRoom.agents.map((ag) => {
+                    const alreadyBound = ag.adapterId === selected.id;
+                    const justAssigned = assignedAgentId === ag.id;
+                    return (
+                      <button
+                        key={ag.id}
+                        type="button"
+                        onClick={async () => {
+                          await onAssignToAgent(ag.id, selected.id);
+                          setAssignedAgentId(ag.id);
+                          setTimeout(() => setAssignedAgentId(null), 1600);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                          alreadyBound
+                            ? 'bg-blue-50 border-blue-600 text-blue-700'
+                            : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
+                        }`}
+                      >
+                        {(alreadyBound || justAssigned) && (
+                          <Check className="w-3 h-3 text-blue-600" />
+                        )}
+                        <span>
+                          {ag.name} ({ag.role})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

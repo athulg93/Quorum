@@ -1,0 +1,6 @@
+{
+  "name": "Quorum",
+  "description": "Open-source, local-first, provider-independent multi-agent collaboration platform with neutral human-directed orchestration, pluggable runtime adapters, artifacts, and approval gates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
