@@ -13,6 +13,7 @@ import type {
   WorkflowDefinition,
 } from '../src/shared/types.ts';
 import { ensureWorkspaceReady } from './workspace.ts';
+import { readCodexLocalCatalog } from './adapters/modelCatalog.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.quorum-data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
@@ -37,6 +38,8 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
         'Provider-free neutral adapter. Assembles structured room context so you can copy it to any external AI runtime or enter a response directly—zero vendor lock-in.',
       defaultModel: 'human-relay',
       availableModels: ['human-relay', 'external-paste'],
+      supportedLevels: ['auto'],
+      defaultLevel: 'auto',
       authMode: 'none',
       status: 'ready',
       statusDetail: 'Always available offline with zero external account required',
@@ -62,10 +65,22 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       description:
         'Connects to a locally running Ollama daemon via its official /api/chat streaming endpoint for private, offline multi-agent execution.',
       defaultModel: 'llama3.2',
-      availableModels: ['llama3.2', 'qwen2.5-coder:14b', 'deepseek-r1:14b', 'mistral'],
+      availableModels: [
+        'llama3.2',
+        'llama3.3',
+        'qwen2.5-coder:14b',
+        'qwen2.5-coder:32b',
+        'deepseek-r1:14b',
+        'deepseek-r1:32b',
+        'mistral',
+        'gemma3',
+      ],
+      supportedLevels: ['auto'],
+      defaultLevel: 'auto',
       endpointUrl: 'http://127.0.0.1:11434',
       loginCommand: 'ollama serve && ollama pull llama3.2',
       localBinaryName: 'ollama',
+      envVarName: 'OLLAMA_BASE_URL',
       officialDocsUrl: 'https://ollama.com',
       authMode: 'none',
       status: 'unconfigured',
@@ -92,8 +107,19 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       description:
         'Connects to your official OpenAI Codex subscription runtime over ACP JSON-RPC or CLI. Codex manages its own OpenAI sign-in and usage limits natively.',
       defaultModel: 'codex-default',
-      availableModels: ['codex-default', 'o4-mini-codex', 'gpt-5-codex'],
-      cliCommand: 'codex --json',
+      availableModels: [
+        'codex-default',
+        'gpt-6.3-astra',
+        'gpt-6.2-astra',
+        'gpt-6.2-sol',
+        'gpt-6.1-terra',
+        'gpt-6.1-sol',
+        'gpt-5-codex',
+        'o4-mini-codex',
+      ],
+      supportedLevels: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+      defaultLevel: 'auto',
+      cliCommand: 'codex exec --json',
       loginCommand: 'codex login',
       localBinaryName: 'codex',
       officialDocsUrl: 'https://developers.openai.com/codex',
@@ -122,15 +148,24 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       protocol: 'ACP / JSON-RPC',
       description:
         'Connects to your official Google Antigravity agent runtime via ACP JSON-RPC or SDK while Antigravity manages Google account sign-in and quotas independently.',
-      defaultModel: 'antigravity-agent',
-      availableModels: ['antigravity-agent', 'antigravity-fast'],
-      cliCommand: 'agy acp --stdio',
-      loginCommand: 'agy auth login',
+      defaultModel: 'gemini-4-hydrogen-medium',
+      availableModels: [
+        'gemini-4-hydrogen-high',
+        'gemini-4-hydrogen-medium',
+        'gemini-4-hydrogen-low',
+        'gemini-4-hydrogen-xhigh',
+        'antigravity-agent',
+        'antigravity-fast',
+      ],
+      supportedLevels: ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      defaultLevel: 'auto',
+      cliCommand: 'agy acp',
+      loginCommand: 'agy login',
       localBinaryName: 'agy',
       officialDocsUrl: 'https://antigravity.google',
       authMode: 'none',
       status: 'unconfigured',
-      statusDetail: 'Sign in through the official Antigravity CLI (`agy auth login`) or activate a compliant relay session',
+      statusDetail: 'Sign in through the official Antigravity CLI (`agy login`) or activate a compliant relay session',
       capabilities: {
         streaming: true,
         persistentSessions: true,
@@ -153,15 +188,24 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       protocol: 'CLI / JSON',
       description:
         'Connects to Anthropic Claude Code using its official headless JSON stream (`claude -p --output-format stream-json`) or ACP wrapper. Claude Code manages its own Anthropic sign-in.',
-      defaultModel: 'claude-sonnet',
-      availableModels: ['claude-sonnet', 'claude-opus'],
+      defaultModel: 'sonnet',
+      availableModels: [
+        'sonnet',
+        'opus',
+        'haiku',
+        'claude-opus-4-20250514',
+        'claude-sonnet-4-20250514',
+        'claude-haiku-4-5-20251001',
+      ],
+      supportedLevels: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+      defaultLevel: 'auto',
       cliCommand: 'claude -p --output-format stream-json',
-      loginCommand: 'claude login',
+      loginCommand: 'claude auth login',
       localBinaryName: 'claude',
       officialDocsUrl: 'https://docs.anthropic.com/en/docs/claude-code',
       authMode: 'none',
       status: 'unconfigured',
-      statusDetail: 'Sign in with your official Claude Code CLI (`claude login`) or activate a compliant relay session',
+      statusDetail: 'Sign in with your official Claude Code CLI (`claude auth login`) or activate a compliant relay session',
       capabilities: {
         streaming: true,
         persistentSessions: true,
@@ -185,7 +229,17 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       description:
         'Direct server-side OpenAI API streaming with no local Codex CLI required. Authenticates strictly via the server OPENAI_API_KEY environment secret.',
       defaultModel: 'gpt-4.1-mini',
-      availableModels: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
+      availableModels: [
+        'gpt-4.1',
+        'gpt-4.1-mini',
+        'gpt-4.1-nano',
+        'o4-mini',
+        'o3',
+        'gpt-4o',
+        'gpt-4o-mini',
+      ],
+      supportedLevels: ['auto', 'low', 'medium', 'high'],
+      defaultLevel: 'auto',
       officialDocsUrl: 'https://platform.openai.com/docs',
       envVarName: 'OPENAI_API_KEY',
       authMode: hasOpenAIKey ? 'server_env' : 'none',
@@ -193,7 +247,7 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       status: hasOpenAIKey ? 'ready' : 'unconfigured',
       statusDetail: hasOpenAIKey
         ? 'Connected via server OPENAI_API_KEY secret and ready to stream'
-        : 'Configure OPENAI_API_KEY in Settings > Secrets (or local .env)',
+        : 'Configure OPENAI_API_KEY via Connect API (or local .env)',
       capabilities: {
         streaming: true,
         persistentSessions: true,
@@ -217,7 +271,14 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       description:
         'Direct server-side Anthropic Claude API streaming with no local Claude Code CLI required. Authenticates strictly via the server ANTHROPIC_API_KEY environment secret.',
       defaultModel: 'claude-sonnet-4-20250514',
-      availableModels: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+      availableModels: [
+        'claude-opus-4-20250514',
+        'claude-sonnet-4-20250514',
+        'claude-3-7-sonnet-latest',
+        'claude-3-5-haiku-latest',
+      ],
+      supportedLevels: ['auto', 'low', 'medium', 'high'],
+      defaultLevel: 'auto',
       officialDocsUrl: 'https://docs.anthropic.com/en/api/messages',
       envVarName: 'ANTHROPIC_API_KEY',
       authMode: hasAnthropicKey ? 'server_env' : 'none',
@@ -225,7 +286,7 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       status: hasAnthropicKey ? 'ready' : 'unconfigured',
       statusDetail: hasAnthropicKey
         ? 'Connected via server ANTHROPIC_API_KEY secret and ready to stream'
-        : 'Configure ANTHROPIC_API_KEY in Settings > Secrets (or local .env)',
+        : 'Configure ANTHROPIC_API_KEY via Connect API (or local .env)',
       capabilities: {
         streaming: true,
         persistentSessions: true,
@@ -249,7 +310,15 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       description:
         'Direct server-side Gemini API adapter powered by the official @google/genai SDK with no local CLI required. Uses server environment credentials—never browser forms.',
       defaultModel: 'gemini-4-hydrogen',
-      availableModels: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+      availableModels: [
+        'gemini-4-hydrogen',
+        'gemini-3.5-flash-lite',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+      ],
+      supportedLevels: ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+      defaultLevel: 'auto',
       officialDocsUrl: 'https://ai.google.dev/gemini-api/docs',
       envVarName: 'GEMINI_API_KEY',
       authMode: hasGeminiKey ? 'server_env' : 'none',
@@ -257,7 +326,7 @@ export function createDefaultAdapters(): ProviderAdapterConfig[] {
       status: hasGeminiKey ? 'ready' : 'unconfigured',
       statusDetail: hasGeminiKey
         ? 'Connected via server GEMINI_API_KEY secret (optional pluggable adapter)'
-        : 'Configure GEMINI_API_KEY in Settings > Secrets (or local .env)',
+        : 'Configure GEMINI_API_KEY via Connect API (or local .env)',
       capabilities: {
         streaming: true,
         persistentSessions: true,
@@ -1164,9 +1233,20 @@ export function loadStore(): QuorumStoreState {
       };
       parsed.adapters = parsed.adapters.map((a) => {
         const def = freshDefaults.find((d) => d.id === a.id);
+        const codexLocal = a.runtimeType === 'codex_acp' ? readCodexLocalCatalog() : null;
+        const mergedModels = Array.from(
+          new Set([
+            ...(codexLocal?.models ?? []),
+            ...(a.availableModels ?? []),
+            ...(def?.availableModels ?? []),
+          ])
+        );
         const merged = {
           ...def,
           ...a,
+          availableModels: mergedModels,
+          supportedLevels: codexLocal?.supportedLevels ?? a.supportedLevels ?? def?.supportedLevels,
+          defaultLevel: a.defaultLevel ?? def?.defaultLevel,
           loginCommand: a.loginCommand ?? def?.loginCommand,
           officialDocsUrl: a.officialDocsUrl ?? def?.officialDocsUrl,
           localBinaryName: a.localBinaryName ?? def?.localBinaryName,
@@ -1187,7 +1267,7 @@ export function loadStore(): QuorumStoreState {
             status: isSet ? 'ready' : 'unconfigured',
             statusDetail: isSet
               ? `Connected via server ${varName} secret and ready to stream`
-              : `Configure ${varName} in Settings > Secrets (or local .env)`,
+              : `Configure ${varName} via Connect API (or local .env)`,
           };
         }
         return merged;

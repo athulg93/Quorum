@@ -8,8 +8,12 @@ import type {
   QueuedTurn,
   Room,
 } from '../../src/shared/types.ts';
-import { extractArtifactCandidate } from '../adapters/promptBuilder.ts';
+import {
+  extractArtifactCandidate,
+  VERBATIM_MESSAGE_WINDOW,
+} from '../adapters/promptBuilder.ts';
 import { resolveAdapter } from '../adapters/registry.ts';
+import { detectOfficialRuntimeBinary } from '../adapters/runtimeDetect.ts';
 import type { WorkspaceContextSnippet } from '../adapters/types.ts';
 import { appendAuditEvent, createId, loadStore, saveStore } from '../persistence.ts';
 import { tryReadWorkspaceFile, writeWorkspaceFile } from '../workspace.ts';
@@ -187,8 +191,13 @@ async function executeSingleAgentTurn(
   const handoffMsg = turn.handoffFromMessageId
     ? room.messages.find((m) => m.id === turn.handoffFromMessageId)
     : undefined;
+  const handoffInVerbatimWindow = Boolean(
+    handoffMsg && room.messages.slice(-VERBATIM_MESSAGE_WINDOW).some((m) => m.id === handoffMsg.id)
+  );
   const handoffContext = handoffMsg
-    ? `Focused message from ${handoffMsg.senderName}${handoffMsg.role ? ` (${handoffMsg.role})` : ''}:\n${handoffMsg.content}`
+    ? handoffInVerbatimWindow
+      ? `Focus your response directly on ${handoffMsg.senderName}${handoffMsg.role ? ` (${handoffMsg.role})` : ''}'s message in the recent conversation above.`
+      : `Focused older message from ${handoffMsg.senderName}${handoffMsg.role ? ` (${handoffMsg.role})` : ''}:\n${handoffMsg.content}`
     : undefined;
 
   appendAuditEvent(store, {
@@ -407,12 +416,20 @@ async function executeQueuedTurn(
     const relayAgents: AgentInstance[] = [];
     for (const ag of selectedAgents) {
       const cfg = findAdapterConfig(ag.adapterId);
-      if (
+      const isLiveApi =
         cfg.runtimeType === 'gemini_sdk' ||
         cfg.runtimeType === 'openai_api' ||
-        cfg.runtimeType === 'anthropic_api' ||
-        cfg.runtimeType === 'ollama_http'
-      ) {
+        cfg.runtimeType === 'anthropic_api';
+      const isLiveOllama =
+        cfg.runtimeType === 'ollama_http' && Boolean(process.env.OLLAMA_BASE_URL?.trim());
+      const isLiveNativeCli =
+        (cfg.runtimeType === 'codex_acp' ||
+          cfg.runtimeType === 'antigravity_sdk' ||
+          cfg.runtimeType === 'claude_code_headless') &&
+        cfg.authMode === 'native_runtime' &&
+        detectOfficialRuntimeBinary(cfg.localBinaryName).detected;
+
+      if (isLiveApi || isLiveOllama || isLiveNativeCli) {
         liveAgents.push(ag);
       } else {
         relayAgents.push(ag);
@@ -559,7 +576,7 @@ export async function dispatchHumanPrompt(
     senderType: 'human',
     senderId: 'human_conductor',
     senderName: 'You (Conductor)',
-    roundLabel: room.mode === 'manual_conductor' ? 'Conductor Note' : undefined,
+    roundLabel: room.mode === 'manual_conductor' ? 'Shared to Everyone' : undefined,
     content: content.trim(),
     createdAt: new Date().toISOString(),
     status: 'complete',

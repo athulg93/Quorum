@@ -18,6 +18,7 @@ import {
   type DaemonManifest,
   type PublicDaemonInfo,
 } from '../server/daemon.ts';
+import { runAcpStdioBridge, runMcpStdioBridge } from '../server/stdioBridges.ts';
 import type { PlayerProfile, QuorumStoreState } from '../src/shared/types.ts';
 
 interface DaemonRequestResult<T> {
@@ -134,8 +135,8 @@ Usage:
   quorum status                                   Check running daemon, IPC transport & counts
   quorum players [--search <name-or-#tag>]        List or search registered Players
   quorum rooms                                    List collaboration chats & pending gates
-  quorum mcp --stdio                              MCP server bridge (Phase 2)
-  quorum acp --stdio                              ACP agent server bridge (Phase 3)
+  quorum mcp --stdio                              Start MCP stdio server bridge (JSON-RPC 2.0)
+  quorum acp --stdio                              Start ACP stdio agent bridge (JSON-RPC 2.0)
   quorum help                                     Show this help
 `);
 }
@@ -289,14 +290,24 @@ async function main(): Promise<void> {
     case 'rooms':
       await cmdRooms();
       break;
-    case 'mcp':
-      console.error('Quorum MCP stdio bridge is scheduled for Phase 2 (daemon IPC + bearer auth foundation is ready).');
-      process.exit(2);
+    case 'mcp': {
+      const found = loadActiveManifest();
+      if (!found) {
+        console.error('Quorum daemon is not running. Start it with: npm run quorum -- start');
+        process.exit(1);
+      }
+      runMcpStdioBridge(found.manifest, daemonRequest);
       break;
-    case 'acp':
-      console.error('Quorum ACP stdio agent server is scheduled for Phase 3 (daemon IPC + bearer auth foundation is ready).');
-      process.exit(2);
+    }
+    case 'acp': {
+      const found = loadActiveManifest();
+      if (!found) {
+        console.error('Quorum daemon is not running. Start it with: npm run quorum -- start');
+        process.exit(1);
+      }
+      runAcpStdioBridge(found.manifest, daemonRequest);
       break;
+    }
     case 'help':
     case '--help':
     case '-h':

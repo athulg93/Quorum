@@ -9,9 +9,17 @@ import type {
   CollaborationMode,
   PlayerProfile,
   QueuedTurn,
+  ReasoningLevel,
   Room,
+  UsageReport,
   WorkflowDefinition,
 } from './src/shared/types.ts';
+import {
+  checkNativeCliAuthStatus,
+  launchNativeCliLogin,
+} from './server/adapters/manualAndOfficialAdapters.ts';
+import { discoverModelsForAdapter } from './server/adapters/modelCatalog.ts';
+import { buildUsageReport } from './server/adapters/quotaService.ts';
 import { resolveAdapter } from './server/adapters/registry.ts';
 import { detectOfficialRuntimeBinary } from './server/adapters/runtimeDetect.ts';
 import { QuorumDaemonSecurity } from './server/daemon.ts';
@@ -31,6 +39,12 @@ import {
   resetStoreToSeed,
   saveStore,
 } from './server/persistence.ts';
+import {
+  getSecretsStatus,
+  isAllowedSecretKey,
+  setLocalEnvSecret,
+  syncAdapterConfigWithEnv,
+} from './server/secrets.ts';
 import {
   deleteWorkspaceFile,
   getWorkspaceRootDisplay,
@@ -160,6 +174,7 @@ async function startServer(): Promise<void> {
       description = '',
       adapterId = 'adapter_manual_relay',
       model,
+      reasoningLevel = 'auto',
       permissions,
       isSupervisor = false,
     } = req.body as Partial<PlayerProfile>;
@@ -181,6 +196,7 @@ async function startServer(): Promise<void> {
       description: String(description).trim(),
       adapterId: adapter?.id ?? 'adapter_manual_relay',
       model: (typeof model === 'string' && model.trim()) || adapter?.defaultModel || 'human-relay',
+      reasoningLevel: (reasoningLevel as ReasoningLevel) || 'auto',
       permissions: {
         canReadWorkspace: permissions?.canReadWorkspace ?? true,
         canProposeEdits: permissions?.canProposeEdits ?? false,
@@ -224,6 +240,9 @@ async function startServer(): Promise<void> {
     if (typeof patch.model === 'string' && patch.model.trim()) {
       player.model = patch.model.trim();
     }
+    if (typeof patch.reasoningLevel === 'string') {
+      player.reasoningLevel = patch.reasoningLevel as ReasoningLevel;
+    }
     if (patch.permissions) {
       player.permissions = {
         ...player.permissions,
@@ -251,6 +270,7 @@ async function startServer(): Promise<void> {
               customInstructions: player.description,
               adapterId: player.adapterId,
               model: player.model,
+              reasoningLevel: player.reasoningLevel,
               permissions: { ...player.permissions },
               isSupervisor: player.isSupervisor,
             };
@@ -307,6 +327,7 @@ async function startServer(): Promise<void> {
         customInstructions: ag.customInstructions || '',
         adapterId: ag.adapterId || 'adapter_manual_relay',
         model: ag.model || 'human-relay',
+        reasoningLevel: ag.reasoningLevel || 'auto',
         permissions: {
           canReadWorkspace: ag.permissions?.canReadWorkspace ?? true,
           canProposeEdits: ag.permissions?.canProposeEdits ?? false,
@@ -705,6 +726,16 @@ async function startServer(): Promise<void> {
     if (result.models && result.models.length > 0) {
       cfg.availableModels = result.models;
     }
+    if (cfg.status === 'ready') {
+      const discovered = await discoverModelsForAdapter(cfg);
+      if (discovered.models.length > 0) {
+        cfg.availableModels = discovered.models;
+      }
+      if (discovered.supportedLevels) {
+        cfg.supportedLevels = discovered.supportedLevels;
+      }
+    }
+
     appendAuditEvent(store, {
       protocol: 'ACP',
       method: 'initialize',
@@ -737,25 +768,14 @@ async function startServer(): Promise<void> {
     const binaryCheck = detectOfficialRuntimeBinary(cfg.localBinaryName);
     cfg.binaryDetected = binaryCheck.detected;
 
+    let authStatus: { checked: boolean; authenticated: boolean; detail?: string } | undefined;
+
     if (
       cfg.runtimeType === 'gemini_sdk' ||
       cfg.runtimeType === 'openai_api' ||
       cfg.runtimeType === 'anthropic_api'
     ) {
-      const envName =
-        cfg.runtimeType === 'openai_api'
-          ? 'OPENAI_API_KEY'
-          : cfg.runtimeType === 'anthropic_api'
-            ? 'ANTHROPIC_API_KEY'
-            : 'GEMINI_API_KEY';
-      const hasKey = Boolean(process.env[envName] && process.env[envName]!.trim().length > 0);
-      cfg.authMode = hasKey ? 'server_env' : 'none';
-      cfg.status = hasKey ? 'ready' : 'unconfigured';
-      cfg.connectedAccountLabel = hasKey ? label || `Server ${envName}` : undefined;
-      cfg.connectedAt = hasKey ? new Date().toISOString() : undefined;
-      cfg.statusDetail = hasKey
-        ? `Connected via server ${envName} secret and ready to stream.`
-        : `Set ${envName} in Settings > Secrets (or your local .env) to enable direct server-side streaming.`;
+      syncAdapterConfigWithEnv(cfg, label || undefined);
     } else if (cfg.runtimeType === 'manual_relay') {
       cfg.authMode = 'none';
       cfg.status = 'ready';
@@ -763,12 +783,25 @@ async function startServer(): Promise<void> {
       cfg.connectedAt = new Date().toISOString();
       cfg.statusDetail = 'Always ready offline with zero external sign-in.';
     } else if (mode === 'native_runtime') {
-      if (binaryCheck.detected) {
-        cfg.authMode = 'native_runtime';
-        cfg.status = 'ready';
-        cfg.connectedAccountLabel = label || `${cfg.officialRuntime} (Local Session)`;
-        cfg.connectedAt = new Date().toISOString();
-        cfg.statusDetail = `Official binary detected at ${binaryCheck.resolvedPath}. Ready to delegate turns via ${cfg.protocol}.`;
+      if (binaryCheck.detected && binaryCheck.resolvedPath) {
+        authStatus = await checkNativeCliAuthStatus(cfg.runtimeType, binaryCheck.resolvedPath);
+        if (authStatus.checked && !authStatus.authenticated) {
+          cfg.authMode = 'none';
+          cfg.status = 'unconfigured';
+          cfg.connectedAccountLabel = undefined;
+          cfg.connectedAt = undefined;
+          cfg.statusDetail = `Binary detected at ${binaryCheck.resolvedPath}, but not signed in yet. Run \`${cfg.loginCommand ?? 'login'}\` (or click Launch Terminal Sign-In), then click Detect & Connect again.`;
+        } else {
+          cfg.authMode = 'native_runtime';
+          cfg.status = 'ready';
+          cfg.connectedAccountLabel =
+            label ||
+            (authStatus.detail ? `${cfg.officialRuntime} · ${authStatus.detail}` : `${cfg.officialRuntime} (Local Session)`);
+          cfg.connectedAt = new Date().toISOString();
+          cfg.statusDetail = `Official binary detected at ${binaryCheck.resolvedPath}${
+            authStatus.detail ? ` (${authStatus.detail})` : ''
+          }. Ready to delegate turns via ${cfg.protocol}.`;
+        }
       } else {
         cfg.authMode = 'relay_session';
         cfg.status = 'relay_ready';
@@ -782,6 +815,16 @@ async function startServer(): Promise<void> {
       cfg.connectedAccountLabel = label || `${cfg.name} (My Account Relay)`;
       cfg.connectedAt = new Date().toISOString();
       cfg.statusDetail = `Connected via compliant Manual Relay session (${cfg.connectedAccountLabel}). Context packets format automatically for ${cfg.name}.`;
+    }
+
+    if (cfg.status === 'ready') {
+      const discovered = await discoverModelsForAdapter(cfg);
+      if (discovered.models.length > 0) {
+        cfg.availableModels = discovered.models;
+      }
+      if (discovered.supportedLevels) {
+        cfg.supportedLevels = discovered.supportedLevels;
+      }
     }
 
     appendAuditEvent(store, {
@@ -800,7 +843,72 @@ async function startServer(): Promise<void> {
       },
     });
     saveStore(store);
-    res.json({ adapter: cfg, binaryCheck });
+    res.json({ adapter: cfg, binaryCheck, authStatus });
+  });
+
+  app.post('/api/v1/adapters/:adapterId/login', (req, res) => {
+    const store = loadStore();
+    const cfg = store.adapters.find((a) => a.id === req.params.adapterId);
+    if (!cfg) {
+      res.status(404).json({ error: 'Adapter not found.' });
+      return;
+    }
+
+    const binaryCheck = detectOfficialRuntimeBinary(cfg.localBinaryName);
+    if (!binaryCheck.detected || !binaryCheck.resolvedPath) {
+      res.status(400).json({
+        error: `Local "${cfg.localBinaryName}" CLI not found. Install it first or use Manual Relay.`,
+      });
+      return;
+    }
+
+    const launched = launchNativeCliLogin(cfg.runtimeType, binaryCheck.resolvedPath);
+    if (!launched) {
+      res.status(400).json({ error: `Terminal login launch is not supported for ${cfg.name}.` });
+      return;
+    }
+
+    res.json({
+      launched: true,
+      resolvedPath: binaryCheck.resolvedPath,
+      command: cfg.loginCommand ?? `${cfg.localBinaryName} login`,
+    });
+  });
+
+  app.post('/api/v1/adapters/:adapterId/models/refresh', async (req, res) => {
+    const store = loadStore();
+    const cfg = store.adapters.find((a) => a.id === req.params.adapterId);
+    if (!cfg) {
+      res.status(404).json({ error: 'Adapter not found.' });
+      return;
+    }
+
+    const discovered = await discoverModelsForAdapter(cfg);
+    if (discovered.models.length > 0) {
+      cfg.availableModels = discovered.models;
+      if (!cfg.availableModels.includes(cfg.defaultModel)) {
+        cfg.defaultModel = discovered.defaultModel || discovered.models[0];
+      }
+    }
+    if (discovered.supportedLevels) {
+      cfg.supportedLevels = discovered.supportedLevels;
+    }
+    saveStore(store);
+    res.json({ adapter: cfg, discovered });
+  });
+
+  // --- Token Counter & Provider Quota Usage ---
+  app.get('/api/v1/usage', async (req, res) => {
+    try {
+      const store = loadStore();
+      const roomId = typeof req.query.roomId === 'string' ? req.query.roomId : undefined;
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const report: UsageReport = await buildUsageReport(store, roomId, forceRefresh);
+      res.json(report);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to inspect usage.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   app.post('/api/v1/adapters/:adapterId/disconnect', (req, res) => {
@@ -830,6 +938,46 @@ async function startServer(): Promise<void> {
     });
     saveStore(store);
     res.json({ adapter: cfg });
+  });
+
+  // --- Local Server Environment Secrets (.env) ---
+  app.get('/api/v1/secrets', (_req, res) => {
+    res.json({ secrets: getSecretsStatus() });
+  });
+
+  app.put('/api/v1/secrets', (req, res) => {
+    try {
+      const { key, value } = req.body as { key?: string; value?: string };
+      if (!key || !isAllowedSecretKey(key)) {
+        res.status(400).json({ error: 'Invalid or unsupported environment key.' });
+        return;
+      }
+      if (typeof value !== 'string') {
+        res.status(400).json({ error: 'Value must be a string.' });
+        return;
+      }
+
+      const configured = setLocalEnvSecret(key, value);
+      const store = loadStore();
+      for (const adapter of store.adapters) {
+        syncAdapterConfigWithEnv(adapter);
+      }
+
+      appendAuditEvent(store, {
+        protocol: 'QUORUM',
+        method: 'secrets.updated',
+        actor: 'Human Conductor',
+        summary: configured
+          ? `Configured ${key} in local .env and live server environment`
+          : `Cleared ${key} from local .env and live server environment`,
+        payload: { key, configured },
+      });
+      saveStore(store);
+      res.json({ secrets: getSecretsStatus(), adapters: store.adapters });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to save secret.';
+      res.status(400).json({ error: msg });
+    }
   });
 
   // --- Custom Roles ---

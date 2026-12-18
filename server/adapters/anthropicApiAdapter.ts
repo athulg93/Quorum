@@ -4,7 +4,9 @@ import type {
   ProviderAdapterConfig,
   Room,
 } from '../../src/shared/types.ts';
+import { discoverModelsForAdapter } from './modelCatalog.ts';
 import { buildSystemPrompt, buildTurnPrompt } from './promptBuilder.ts';
+import { recordHttpRateLimitHeaders } from './quotaService.ts';
 import type {
   AdapterHealthResult,
   AdapterStreamCallbacks,
@@ -19,7 +21,7 @@ function getAnthropicApiKey(): string {
   const key = process.env.ANTHROPIC_API_KEY?.trim();
   if (!key) {
     throw new Error(
-      'ANTHROPIC_API_KEY is not configured in the server environment. Set ANTHROPIC_API_KEY in Settings > Secrets (or your local .env), or switch this seat to Anthropic Claude Code (Local Runtime) / Manual Relay.'
+      'ANTHROPIC_API_KEY is not configured in the server environment. Configure it via Vendors & Runtimes → Connect API (or .env), or switch this seat to Anthropic Claude Code (Local Runtime) / Manual Relay.'
     );
   }
   return key;
@@ -49,7 +51,20 @@ export const anthropicApiAdapter: ProviderAdapter = {
     const apiKey = getAnthropicApiKey();
     const model = input.agent.model || input.config.defaultModel || 'claude-sonnet-4-20250514';
 
-    callbacks.onStatus?.(`Streaming via Anthropic API (${model})`);
+    const level = input.agent.reasoningLevel;
+    const supportsThinking = /claude-(sonnet-4|opus-4|3-7-sonnet)/i.test(model);
+    const thinkingBudget =
+      supportsThinking && level && level !== 'auto'
+        ? level === 'minimal' || level === 'low'
+          ? 1024
+          : level === 'medium'
+            ? 4096
+            : 8192
+        : undefined;
+
+    callbacks.onStatus?.(
+      `Streaming via Anthropic API (${model}${thinkingBudget ? ` · ${level}` : ''})`
+    );
 
     const res = await fetch(ANTHROPIC_MESSAGES_URL, {
       method: 'POST',
@@ -62,12 +77,17 @@ export const anthropicApiAdapter: ProviderAdapter = {
       signal,
       body: JSON.stringify({
         model,
-        max_tokens: 2048,
+        max_tokens: thinkingBudget ? thinkingBudget + 2048 : 2048,
         stream: true,
+        ...(thinkingBudget
+          ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } }
+          : {}),
         system: buildSystemPrompt(input),
         messages: [{ role: 'user', content: buildTurnPrompt(input) }],
       }),
     });
+
+    recordHttpRateLimitHeaders(input.config.id, res.headers, 'anthropic');
 
     if (!res.ok || !res.body) {
       const errBody = await res.text().catch(() => '');
@@ -141,18 +161,19 @@ export const anthropicApiAdapter: ProviderAdapter = {
     return config.capabilities;
   },
 
-  async healthCheck(): Promise<AdapterHealthResult> {
+  async healthCheck(config: ProviderAdapterConfig): Promise<AdapterHealthResult> {
     const hasKey = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
     if (!hasKey) {
       return {
         status: 'unconfigured',
-        detail: 'Set ANTHROPIC_API_KEY in Settings > Secrets (or local .env) to enable direct Anthropic API streaming.',
+        detail: 'Configure ANTHROPIC_API_KEY via Connect API (saves to local .env) to enable direct Anthropic API streaming.',
       };
     }
+    const discovered = await discoverModelsForAdapter(config);
     return {
       status: 'ready',
-      detail: 'Anthropic API adapter configured via server environment secret and ready to stream.',
-      models: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+      detail: `Anthropic API configured (${discovered.models.length} models available).`,
+      models: discovered.models,
     };
   },
 

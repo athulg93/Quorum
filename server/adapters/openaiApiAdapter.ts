@@ -4,7 +4,9 @@ import type {
   ProviderAdapterConfig,
   Room,
 } from '../../src/shared/types.ts';
+import { discoverModelsForAdapter } from './modelCatalog.ts';
 import { buildSystemPrompt, buildTurnPrompt } from './promptBuilder.ts';
+import { recordHttpRateLimitHeaders } from './quotaService.ts';
 import type {
   AdapterHealthResult,
   AdapterStreamCallbacks,
@@ -19,7 +21,7 @@ function getOpenAIApiKey(): string {
   const key = process.env.OPENAI_API_KEY?.trim();
   if (!key) {
     throw new Error(
-      'OPENAI_API_KEY is not configured in the server environment. Set OPENAI_API_KEY in Settings > Secrets (or your local .env), or switch this seat to OpenAI Codex (Local Runtime) / Manual Relay.'
+      'OPENAI_API_KEY is not configured in the server environment. Configure it via Vendors & Runtimes → Connect API (or .env), or switch this seat to OpenAI Codex (Local Runtime) / Manual Relay.'
     );
   }
   return key;
@@ -49,7 +51,20 @@ export const openaiApiAdapter: ProviderAdapter = {
     const apiKey = getOpenAIApiKey();
     const model = input.agent.model || input.config.defaultModel || 'gpt-4.1-mini';
 
-    callbacks.onStatus?.(`Streaming via OpenAI API (${model})`);
+    const level = input.agent.reasoningLevel;
+    const isReasoningModel = /^(o[134]|gpt-5|gpt-6)/i.test(model);
+    const reasoningEffort =
+      isReasoningModel && level && level !== 'auto'
+        ? level === 'minimal'
+          ? 'low'
+          : level === 'xhigh' || level === 'max'
+            ? 'high'
+            : level
+        : undefined;
+
+    callbacks.onStatus?.(
+      `Streaming via OpenAI API (${model}${reasoningEffort ? ` · ${reasoningEffort}` : ''})`
+    );
 
     const res = await fetch(OPENAI_CHAT_URL, {
       method: 'POST',
@@ -63,12 +78,15 @@ export const openaiApiAdapter: ProviderAdapter = {
         model,
         stream: true,
         stream_options: { include_usage: true },
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         messages: [
           { role: 'system', content: buildSystemPrompt(input) },
           { role: 'user', content: buildTurnPrompt(input) },
         ],
       }),
     });
+
+    recordHttpRateLimitHeaders(input.config.id, res.headers, 'openai');
 
     if (!res.ok || !res.body) {
       const errBody = await res.text().catch(() => '');
@@ -141,18 +159,19 @@ export const openaiApiAdapter: ProviderAdapter = {
     return config.capabilities;
   },
 
-  async healthCheck(): Promise<AdapterHealthResult> {
+  async healthCheck(config: ProviderAdapterConfig): Promise<AdapterHealthResult> {
     const hasKey = Boolean(process.env.OPENAI_API_KEY?.trim());
     if (!hasKey) {
       return {
         status: 'unconfigured',
-        detail: 'Set OPENAI_API_KEY in Settings > Secrets (or local .env) to enable direct OpenAI API streaming.',
+        detail: 'Configure OPENAI_API_KEY via Connect API (saves to local .env) to enable direct OpenAI API streaming.',
       };
     }
+    const discovered = await discoverModelsForAdapter(config);
     return {
       status: 'ready',
-      detail: 'OpenAI API adapter configured via server environment secret and ready to stream.',
-      models: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
+      detail: `OpenAI API configured (${discovered.models.length} models available).`,
+      models: discovered.models,
     };
   },
 

@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   COLLABORATION_MODES,
+  REASONING_LEVEL_OPTIONS,
   type AgentInstance,
   type ApprovalRequest,
   type Artifact,
@@ -33,6 +34,7 @@ import {
   type Message,
   type ProviderAdapterConfig,
   type QueuedTurn,
+  type ReasoningLevel,
   type Room,
   type WorkflowDefinition,
   type WorkspaceFileEntry,
@@ -58,6 +60,7 @@ interface RoomStageProps {
   onEditAgent: (agent: AgentInstance) => void;
   onQuickSwapAdapter: (agentId: string, adapterId: string) => Promise<void>;
   onQuickSwapModel: (agentId: string, model: string) => Promise<void>;
+  onQuickSwapLevel: (agentId: string, level: ReasoningLevel) => Promise<void>;
   onUpdateRoom: (
     patch: Partial<
       Pick<
@@ -187,6 +190,7 @@ export function RoomStage({
   onEditAgent,
   onQuickSwapAdapter,
   onQuickSwapModel,
+  onQuickSwapLevel,
   onUpdateRoom,
   onSendMessage,
   onPromptAgent,
@@ -200,7 +204,8 @@ export function RoomStage({
   const [pacing, setPacing] = useState<'auto' | 'step'>('auto');
   const [contextExpanded, setContextExpanded] = useState(false);
   const [contextDraft, setContextDraft] = useState(room.sharedContext);
-  const [handoffMenuMsgId, setHandoffMenuMsgId] = useState<string | null>(null);
+  const [askNextOpen, setAskNextOpen] = useState(false);
+  const [handoffSourceMsgId, setHandoffSourceMsgId] = useState<string | null>(null);
   const [handoffNote, setHandoffNote] = useState('');
   const [seatPopoverId, setSeatPopoverId] = useState<string | null>(null);
   const [queueMenuOpen, setQueueMenuOpen] = useState(false);
@@ -217,7 +222,8 @@ export function RoomStage({
     setContextDraft(room.sharedContext);
     setSelectedTargetIds([]);
     setSeatPopoverId(null);
-    setHandoffMenuMsgId(null);
+    setAskNextOpen(false);
+    setHandoffSourceMsgId(null);
   }, [room.id, room.sharedContext]);
 
   useEffect(() => {
@@ -380,7 +386,7 @@ export function RoomStage({
       return `Ask ${effectiveTargetIds.length} Players`;
     }
     if (room.mode === 'manual_conductor') {
-      return 'Post to Chat';
+      return 'Post to Everyone';
     }
     if (pacing === 'step') {
       return `Start Step 1 (${activeModeMeta.shortLabel})`;
@@ -475,89 +481,59 @@ export function RoomStage({
                   </>
                 )}
               </div>
-
-              {/* Directed Steer / Hand Off control */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHandoffMenuMsgId((prev) => (prev === msg.id ? null : msg.id));
-                    setHandoffNote('');
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <span>Ask player to reply</span>
-                  <ArrowRight className="w-3 h-3" />
-                </button>
-                {handoffMenuMsgId === msg.id && (
-                  <div className="absolute right-0 mt-1 w-72 bg-white border border-slate-200 rounded-lg shadow-lg p-2.5 space-y-2 z-20">
-                    <div className="text-[11px] font-medium text-slate-500">
-                      Direct {msg.senderName}’s message to a player:
-                    </div>
-                    <input
-                      type="text"
-                      value={handoffNote}
-                      onChange={(e) => setHandoffNote(e.target.value)}
-                      placeholder="Optional instruction (e.g., Review for edge cases)"
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
-                    />
-                    <div className="divide-y divide-slate-100 max-h-48 overflow-y-auto">
-                      {room.agents.map((ag) => (
-                        <button
-                          key={ag.id}
-                          type="button"
-                          onClick={async () => {
-                            const note = handoffNote.trim();
-                            setHandoffMenuMsgId(null);
-                            setHandoffNote('');
-                            await onPromptAgent({
-                              agentId: ag.id,
-                              handoffFromMessageId: msg.id,
-                              directive:
-                                note ||
-                                `Review, challenge, or build directly upon ${msg.senderName}'s message above from your ${formatRoleLabel(ag.role, ag.seniority)} perspective.`,
-                            });
-                          }}
-                          className="w-full text-left px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50 hover:text-slate-900 flex items-center justify-between gap-2 rounded cursor-pointer"
-                        >
-                          <span className="font-medium truncate">{ag.name}</span>
-                          <span className="text-[11px] text-slate-400 truncate">
-                            {formatRoleLabel(ag.role, ag.seniority)}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
             </div>
 
             <div className="mt-2">
               <MarkdownContent content={msg.content || (msg.status === 'streaming' ? '…' : '')} />
             </div>
 
-            {(linkedArtifact || msg.usage || (msg.attachedFiles && msg.attachedFiles.length > 0)) && (
-              <div className="mt-3 flex items-center gap-3 flex-wrap text-xs text-slate-500">
-                {linkedArtifact && (
+            {(linkedArtifact ||
+              msg.usage ||
+              (msg.attachedFiles && msg.attachedFiles.length > 0) ||
+              room.agents.length > 0) && (
+              <div className="mt-3 flex items-center justify-between gap-3 flex-wrap text-xs text-slate-500">
+                <div className="flex items-center gap-3 flex-wrap">
+                  {linkedArtifact && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenInspectorTab('artifacts')}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
+                    >
+                      <FileCode2 className="w-3.5 h-3.5" />
+                      <span>Inspect Artifact: {linkedArtifact.title}</span>
+                    </button>
+                  )}
+                  {msg.attachedFiles && msg.attachedFiles.length > 0 && (
+                    <span className="font-mono text-[11px] text-slate-500">
+                      Files: {msg.attachedFiles.join(', ')}
+                    </span>
+                  )}
+                  {msg.usage?.durationMs && (
+                    <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                      {(msg.usage.durationMs / 1000).toFixed(1)}s
+                      {msg.usage.outputTokens ? ` · ${msg.usage.outputTokens} tok` : ''}
+                    </span>
+                  )}
+                </div>
+
+                {room.agents.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => onOpenInspectorTab('artifacts')}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
+                    onClick={() => {
+                      setHandoffSourceMsgId(msg.id);
+                      setQueueMenuOpen(false);
+                      setAskNextOpen(true);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      handoffSourceMsgId === msg.id && askNextOpen
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                        : 'text-slate-400 hover:text-slate-800 hover:bg-slate-100'
+                    }`}
+                    title={`Select ${msg.senderName}'s message in the bottom Ask Next Player bar`}
                   >
-                    <FileCode2 className="w-3.5 h-3.5" />
-                    <span>Inspect Artifact: {linkedArtifact.title}</span>
+                    <span>Reply to this</span>
+                    <ArrowRight className="w-3 h-3" />
                   </button>
-                )}
-                {msg.attachedFiles && msg.attachedFiles.length > 0 && (
-                  <span className="font-mono text-[11px] text-slate-500">
-                    Files: {msg.attachedFiles.join(', ')}
-                  </span>
-                )}
-                {msg.usage?.durationMs && (
-                  <span className="font-mono text-[11px] tabular-nums text-slate-400">
-                    {(msg.usage.durationMs / 1000).toFixed(1)}s
-                    {msg.usage.outputTokens ? ` · ${msg.usage.outputTokens} tok` : ''}
-                  </span>
                 )}
               </div>
             )}
@@ -687,7 +663,12 @@ export function RoomStage({
                     <span className="text-slate-300" aria-hidden="true">
                       ·
                     </span>
-                    <span className="font-mono text-[11px] text-slate-500">{ag.model}</span>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      {ag.model}
+                      {ag.reasoningLevel && ag.reasoningLevel !== 'auto'
+                        ? ` · ${ag.reasoningLevel}`
+                        : ''}
+                    </span>
                     <ChevronDown className="w-3 h-3 text-slate-400" />
                   </button>
 
@@ -742,6 +723,27 @@ export function RoomStage({
                             {modelOptions.map((m) => (
                               <option key={m} value={m}>
                                 {m}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                            Model Level / Effort
+                          </label>
+                          <select
+                            value={ag.reasoningLevel ?? 'auto'}
+                            onChange={(e) =>
+                              void onQuickSwapLevel(ag.id, e.target.value as ReasoningLevel)
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                          >
+                            {REASONING_LEVEL_OPTIONS.filter(
+                              (opt) => !ad?.supportedLevels || ad.supportedLevels.includes(opt.id)
+                            ).map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
                               </option>
                             ))}
                           </select>
@@ -1243,23 +1245,168 @@ export function RoomStage({
             </div>
           )}
 
-          <div className={`${isFocusMode ? 'max-w-4xl' : 'max-w-3xl'} mx-auto space-y-2`}>
-            {/* Interactive "Direct to" target bar + Queue builder */}
+          <div className={`${isFocusMode ? 'max-w-4xl' : 'max-w-3xl'} mx-auto space-y-2 relative`}>
+            {/* Popover: Ask next player to reply (anchored to full composer width so it never clips) */}
+            {askNextOpen && room.agents.length > 0 && room.messages.length > 0 && (() => {
+              const fallbackLatest = room.messages[room.messages.length - 1];
+              const targetMsg =
+                (handoffSourceMsgId &&
+                  room.messages.find((m) => m.id === handoffSourceMsgId)) ||
+                fallbackLatest;
+              const isLatest = targetMsg?.id === fallbackLatest?.id;
+
+              return (
+                <div className="absolute left-0 right-0 sm:left-auto sm:right-0 sm:w-80 max-w-full bottom-full mb-2 bg-white border border-slate-200 rounded-lg shadow-lg p-3 space-y-2.5 z-30">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-medium text-slate-600 truncate">
+                      Reply to{' '}
+                      <span className="font-semibold text-slate-900">
+                        {targetMsg?.senderName ?? 'chat'}
+                      </span>
+                      {isLatest ? ' (latest)' : ''}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isLatest && (
+                        <button
+                          type="button"
+                          onClick={() => setHandoffSourceMsgId(null)}
+                          className="text-[11px] font-medium text-blue-600 hover:text-blue-700 cursor-pointer whitespace-nowrap"
+                        >
+                          Use latest
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setAskNextOpen(false)}
+                        className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label="Close reply menu"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={handoffNote}
+                    onChange={(e) => setHandoffNote(e.target.value)}
+                    placeholder="Optional instruction (e.g., Review for edge cases)"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                  />
+                  <div className="divide-y divide-slate-100 max-h-52 overflow-y-auto">
+                    {room.agents.map((ag) => (
+                      <button
+                        key={ag.id}
+                        type="button"
+                        onClick={async () => {
+                          const note = handoffNote.trim();
+                          setAskNextOpen(false);
+                          setHandoffSourceMsgId(null);
+                          setHandoffNote('');
+                          await onPromptAgent({
+                            agentId: ag.id,
+                            handoffFromMessageId: targetMsg?.id,
+                            directive:
+                              note ||
+                              (targetMsg
+                                ? `Review, challenge, or build directly upon ${targetMsg.senderName}'s message above from your ${formatRoleLabel(ag.role, ag.seniority)} perspective.`
+                                : undefined),
+                          });
+                        }}
+                        className="w-full text-left px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50 hover:text-slate-900 flex items-center justify-between gap-2 rounded cursor-pointer"
+                      >
+                        <span className="font-medium truncate">{ag.name}</span>
+                        <span className="text-[11px] text-slate-400 truncate">
+                          {formatRoleLabel(ag.role, ag.seniority)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Popover: Queue / Prompt Turn (anchored to full composer width) */}
+            {queueMenuOpen && (
+              <div className="absolute left-0 right-0 sm:left-auto sm:right-0 sm:w-72 max-w-full bottom-full mb-2 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-20">
+                <div className="px-3 py-1.5 text-[11px] font-medium text-slate-500 border-b border-slate-100 flex items-center justify-between">
+                  <span>Prompt immediately or append to queue:</span>
+                  <button
+                    type="button"
+                    onClick={() => setQueueMenuOpen(false)}
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label="Close queue menu"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {room.agents.map((ag) => (
+                  <div
+                    key={ag.id}
+                    className="px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{ag.name}</div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {formatRoleLabel(ag.role, ag.seniority)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={async () => {
+                          setQueueMenuOpen(false);
+                          await onPromptAgent({ agentId: ag.id });
+                        }}
+                        className="px-2 py-0.5 text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                      >
+                        Now
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleQueueAddAgent(ag.id)}
+                        className="px-2 py-0.5 text-[11px] font-medium text-slate-700 border border-slate-200 hover:bg-white rounded cursor-pointer"
+                      >
+                        + Queue
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                <div className="border-t border-slate-100 mt-1 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleQueueAddGate()}
+                    className="w-full text-left px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-50 cursor-pointer"
+                  >
+                    + Insert Human Approval Checkpoint
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Interactive "Send to" target bar + bottom Ask Next Player & Queue controls */}
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-[11px] font-medium text-slate-500 mr-0.5">
-                  Direct message to:
+                  Send to:
                 </span>
                 <button
                   type="button"
                   onClick={() => setSelectedTargetIds([])}
+                  title={
+                    room.mode === 'manual_conductor'
+                      ? 'Broadcast as shared context visible to everyone in the room (no player replies until you prompt one)'
+                      : `Run using the active ${activeModeMeta.label} flow`
+                  }
                   className={`px-2 py-0.5 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
                     selectedTargetIds.length === 0
                       ? 'bg-slate-900 text-white border-slate-900'
                       : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                   }`}
                 >
-                  {room.mode === 'manual_conductor' ? 'Open Note' : `Flow (${activeModeMeta.shortLabel})`}
+                  {room.mode === 'manual_conductor'
+                    ? 'Everyone (Shared)'
+                    : `Flow (${activeModeMeta.shortLabel})`}
                 </button>
                 {room.agents.map((ag) => {
                   const targeted = selectedTargetIds.includes(ag.id);
@@ -1286,65 +1433,38 @@ export function RoomStage({
                 })}
               </div>
 
-              {/* Queue / Trigger Turn popover */}
-              <div className="relative shrink-0">
+              {/* Bottom-bar Ask Next Player + Queue / Prompt Turn controls */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {room.agents.length > 0 && room.messages.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => {
+                      setQueueMenuOpen(false);
+                      setAskNextOpen((p) => !p);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                      askNextOpen
+                        ? 'bg-blue-50 border-blue-500 text-blue-700'
+                        : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span>Ask next player to reply</span>
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setQueueMenuOpen((p) => !p)}
+                  onClick={() => {
+                    setAskNextOpen(false);
+                    setQueueMenuOpen((p) => !p);
+                  }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-dashed border-slate-300 hover:border-slate-400 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>Queue / Prompt Turn</span>
+                  <span>Queue</span>
                 </button>
-                {queueMenuOpen && (
-                  <div className="absolute right-0 bottom-full mb-1.5 w-64 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-20">
-                    <div className="px-3 py-1.5 text-[11px] font-medium text-slate-500 border-b border-slate-100">
-                      Prompt immediately or append to queue:
-                    </div>
-                    {room.agents.map((ag) => (
-                      <div
-                        key={ag.id}
-                        className="px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-medium truncate">{ag.name}</div>
-                          <div className="text-[10px] text-slate-400 truncate">
-                            {formatRoleLabel(ag.role, ag.seniority)}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            disabled={isRunning}
-                            onClick={async () => {
-                              setQueueMenuOpen(false);
-                              await onPromptAgent({ agentId: ag.id });
-                            }}
-                            className="px-2 py-0.5 text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
-                          >
-                            Now
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleQueueAddAgent(ag.id)}
-                            className="px-2 py-0.5 text-[11px] font-medium text-slate-700 border border-slate-200 hover:bg-white rounded cursor-pointer"
-                          >
-                            + Queue
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    <div className="border-t border-slate-100 mt-1 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleQueueAddGate()}
-                        className="w-full text-left px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-50 cursor-pointer"
-                      >
-                        + Insert Human Approval Checkpoint
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
 
@@ -1366,7 +1486,7 @@ export function RoomStage({
                       .filter(Boolean)
                       .join(', ')}...`
                   : room.mode === 'manual_conductor'
-                    ? 'Write a message, click a player above to address them, or type @PlayerName...'
+                    ? 'Share a message visible to everyone in this room, click a player above, or use "Ask next player to reply"...'
                     : `Describe the task to run in ${activeModeMeta.label} mode...`
               }
               className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
@@ -1374,7 +1494,9 @@ export function RoomStage({
 
             <div className="flex items-center justify-between gap-3">
               <span className="text-[11px] text-slate-500 truncate">
-                {activeModeMeta.description}
+                {room.mode === 'manual_conductor' && effectiveTargetIds.length === 0
+                  ? 'Everyone in this chat sees shared messages as context. Pick a player or "Ask next player to reply" when ready.'
+                  : activeModeMeta.description}
               </span>
               <div className="flex items-center gap-2 shrink-0">
                 {room.mode !== 'manual_conductor' && effectiveTargetIds.length === 0 && (

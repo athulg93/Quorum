@@ -3,8 +3,10 @@ import type {
   AdapterCapabilities,
   AgentInstance,
   ProviderAdapterConfig,
+  ReasoningLevel,
   Room,
 } from '../../src/shared/types.ts';
+import { discoverModelsForAdapter } from './modelCatalog.ts';
 import { buildSystemPrompt, buildTurnPrompt } from './promptBuilder.ts';
 import type {
   AdapterHealthResult,
@@ -14,16 +16,29 @@ import type {
   ProviderAdapter,
 } from './types.ts';
 
-const ALLOWED_GEMINI_MODELS = new Set([
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-]);
+function resolveGeminiThinkingLevel(level?: ReasoningLevel): ThinkingLevel | undefined {
+  switch (level) {
+    case 'minimal':
+      return ThinkingLevel.MINIMAL;
+    case 'low':
+      return ThinkingLevel.LOW;
+    case 'medium':
+      return ThinkingLevel.MEDIUM;
+    case 'high':
+      return ThinkingLevel.HIGH;
+    case 'xhigh':
+    case 'max':
+      return ThinkingLevel.XHIGH;
+    default:
+      return undefined;
+  }
+}
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !apiKey.trim()) {
     throw new Error(
-      'GEMINI_API_KEY is not configured in the server environment. Configure it in Settings > Secrets or bind this agent seat to Manual Relay / Ollama.'
+      'GEMINI_API_KEY is not configured in the server environment. Configure it via Vendors & Runtimes → Connect API (or .env) or bind this agent seat to Manual Relay / Ollama.'
     );
   }
   return new GoogleGenAI({
@@ -63,25 +78,29 @@ export const geminiAdapter: ProviderAdapter = {
   ): Promise<AdapterTaskResult> {
     const startTime = Date.now();
     const ai = createGeminiClient();
-    const requestedModel = input.agent.model || input.config.defaultModel;
-    const model = ALLOWED_GEMINI_MODELS.has(requestedModel)
-      ? requestedModel
-      : 'gemini-4-hydrogen';
+    const requestedModel = (input.agent.model || input.config.defaultModel || 'gemini-4-hydrogen').trim();
+    const model = /^gemini-/i.test(requestedModel) ? requestedModel : 'gemini-4-hydrogen';
+    const explicitThinking = resolveGeminiThinkingLevel(input.agent.reasoningLevel);
+    const thinkingLevel =
+      explicitThinking ?? (model.includes('gemini-4') ? ThinkingLevel.LOW : undefined);
 
     const systemInstruction = buildSystemPrompt(input);
     const prompt = buildTurnPrompt(input);
 
-    callbacks.onStatus?.(`Streaming via ${input.config.name} (${model})`);
+    callbacks.onStatus?.(
+      `Streaming via ${input.config.name} (${model}${
+        input.agent.reasoningLevel && input.agent.reasoningLevel !== 'auto'
+          ? ` · ${input.agent.reasoningLevel}`
+          : ''
+      })`
+    );
 
     const stream = await ai.models.generateContentStream({
       model,
       contents: prompt,
       config: {
         systemInstruction,
-        thinkingConfig:
-          model === 'gemini-4-hydrogen'
-            ? { thinkingLevel: ThinkingLevel.LOW }
-            : undefined,
+        thinkingConfig: thinkingLevel ? { thinkingLevel } : undefined,
       },
     });
 
@@ -121,18 +140,19 @@ export const geminiAdapter: ProviderAdapter = {
     return config.capabilities;
   },
 
-  async healthCheck(): Promise<AdapterHealthResult> {
+  async healthCheck(config: ProviderAdapterConfig): Promise<AdapterHealthResult> {
     const hasKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
     if (!hasKey) {
       return {
         status: 'unconfigured',
-        detail: 'Server GEMINI_API_KEY is not set. Add it in Settings > Secrets or use Manual Relay.',
+        detail: 'Server GEMINI_API_KEY is not set. Configure it via Connect API (saves to .env) or use Manual Relay.',
       };
     }
+    const discovered = await discoverModelsForAdapter(config);
     return {
       status: 'ready',
-      detail: 'Optional Gemini SDK adapter verified and ready on server.',
-      models: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+      detail: `Gemini SDK verified (${discovered.models.length} models available).`,
+      models: discovered.models,
     };
   },
 

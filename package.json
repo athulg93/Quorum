@@ -1,18 +1,23 @@
 {
-  "name": "react-example",
+  "name": "quorum",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Open-source, local-first, provider-independent multi-agent collaboration platform",
+  "license": "Apache-2.0",
   "type": "module",
   "bin": {
     "quorum": "./bin/quorum.ts"
   },
   "scripts": {
+    "preflight": "node scripts/preflight.mjs",
+    "setup": "node scripts/preflight.mjs --install",
+    "predev": "node scripts/preflight.mjs",
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "quorum": "tsx bin/quorum.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "node -e \"import('fs').then(fs => { fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('server.js', { force: true }); })\"",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
@@ -32,7 +37,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

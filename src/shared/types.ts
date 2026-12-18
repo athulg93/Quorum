@@ -63,6 +63,29 @@ export interface AdapterCapabilities {
   byoSubscription: boolean;
 }
 
+export type ReasoningLevel =
+  | 'auto'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max';
+
+export const REASONING_LEVEL_OPTIONS: Array<{
+  id: ReasoningLevel;
+  label: string;
+  shortLabel: string;
+}> = [
+  { id: 'auto', label: 'Auto (Default)', shortLabel: 'Auto' },
+  { id: 'minimal', label: 'Light / Minimal', shortLabel: 'Light' },
+  { id: 'low', label: 'Low', shortLabel: 'Low' },
+  { id: 'medium', label: 'Medium', shortLabel: 'Medium' },
+  { id: 'high', label: 'High', shortLabel: 'High' },
+  { id: 'xhigh', label: 'Extra High', shortLabel: 'XHigh' },
+  { id: 'max', label: 'Max', shortLabel: 'Max' },
+];
+
 export interface ProviderAdapterConfig {
   id: string;
   name: string;
@@ -73,6 +96,8 @@ export interface ProviderAdapterConfig {
   description: string;
   defaultModel: string;
   availableModels: string[];
+  supportedLevels?: ReasoningLevel[];
+  defaultLevel?: ReasoningLevel;
   endpointUrl?: string;
   cliCommand?: string;
   loginCommand?: string;
@@ -106,6 +131,7 @@ export interface PlayerProfile {
   description: string;
   adapterId: string;
   model: string;
+  reasoningLevel?: ReasoningLevel;
   permissions: AgentPermissions;
   isSupervisor?: boolean;
   createdAt: string;
@@ -122,6 +148,7 @@ export interface AgentInstance {
   customInstructions: string;
   adapterId: string;
   model: string;
+  reasoningLevel?: ReasoningLevel;
   permissions: AgentPermissions;
   sessionId: string;
   individualContext: string;
@@ -309,6 +336,47 @@ export interface QuorumStoreState {
   auditEvents: AuditEvent[];
   customRoles: string[];
   preferences: UserPreferences;
+}
+
+export interface QuotaWindow {
+  label: string;
+  remainingPercent?: number;
+  usedPercent?: number;
+  resetsAt?: string;
+  detail?: string;
+}
+
+export interface AdapterQuotaSnapshot {
+  adapterId: string;
+  adapterName: string;
+  provider: string;
+  source: 'live_cli' | 'local_telemetry' | 'http_headers' | 'session_tokens' | 'unavailable';
+  planLabel?: string;
+  windows: QuotaWindow[];
+  sessionInputTokens: number;
+  sessionOutputTokens: number;
+  sessionTurns: number;
+  updatedAt: string;
+  note?: string;
+}
+
+export interface AgentTokenUsageSummary {
+  agentId: string;
+  agentName: string;
+  role: string;
+  adapterId: string;
+  adapterName: string;
+  model: string;
+  reasoningLevel: ReasoningLevel;
+  inputTokens: number;
+  outputTokens: number;
+  turns: number;
+}
+
+export interface UsageReport {
+  generatedAt: string;
+  adapters: AdapterQuotaSnapshot[];
+  roomAgents: AgentTokenUsageSummary[];
 }
 
 export interface ModeMetadata {

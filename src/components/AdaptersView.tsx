@@ -9,6 +9,7 @@ interface AdaptersViewProps {
     patch: Partial<Pick<ProviderAdapterConfig, 'defaultModel' | 'cliCommand' | 'isEnabled'>>
   ) => Promise<void>;
   onCheckHealth: (adapterId: string) => Promise<void>;
+  onRefreshModels: (adapterId: string) => Promise<void>;
   onOpenConnectModal: (adapterId: string) => void;
   onDisconnectAdapter: (adapterId: string) => Promise<void>;
 }
@@ -25,10 +26,12 @@ export function AdaptersView({
   adapters,
   onUpdateAdapter,
   onCheckHealth,
+  onRefreshModels,
   onOpenConnectModal,
   onDisconnectAdapter,
 }: AdaptersViewProps) {
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [refreshingModelsId, setRefreshingModelsId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string>(adapters[0]?.id ?? '');
 
   const selected = adapters.find((a) => a.id === selectedId) ?? adapters[0];
@@ -283,9 +286,29 @@ export function AdaptersView({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Default Model / Profile
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700">
+                      Default Model / Profile ({selected.availableModels.length} available)
+                    </label>
+                    <button
+                      type="button"
+                      disabled={refreshingModelsId === selected.id}
+                      onClick={async () => {
+                        setRefreshingModelsId(selected.id);
+                        try {
+                          await onRefreshModels(selected.id);
+                        } finally {
+                          setRefreshingModelsId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${refreshingModelsId === selected.id ? 'animate-spin' : ''}`}
+                      />
+                      <span>Refresh Models</span>
+                    </button>
+                  </div>
                   <select
                     value={selected.defaultModel}
                     onChange={(e) =>
@@ -323,7 +346,7 @@ export function AdaptersView({
                       Server Environment Variable
                     </label>
                     <div className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-700">
-                      {selected.envVarName} (managed via Settings &gt; Secrets or .env)
+                      {selected.envVarName} (managed via Connect API / local .env)
                     </div>
                   </div>
                 )}

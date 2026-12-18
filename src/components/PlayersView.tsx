@@ -11,10 +11,12 @@ import {
 } from 'lucide-react';
 import {
   BUILT_IN_ROLES,
+  REASONING_LEVEL_OPTIONS,
   SENIORITY_LEVELS,
   type AgentPermissions,
   type PlayerProfile,
   type ProviderAdapterConfig,
+  type ReasoningLevel,
   type Room,
 } from '../shared/types';
 
@@ -31,6 +33,7 @@ interface PlayersViewProps {
     description: string;
     adapterId: string;
     model: string;
+    reasoningLevel?: ReasoningLevel;
     permissions: AgentPermissions;
     isSupervisor: boolean;
   }) => Promise<PlayerProfile>;
@@ -53,6 +56,7 @@ interface PlayerDraft {
   description: string;
   adapterId: string;
   model: string;
+  reasoningLevel: ReasoningLevel;
   customModel: string;
   permissions: AgentPermissions;
   isSupervisor: boolean;
@@ -164,6 +168,7 @@ export function PlayersView({
     description: '',
     adapterId: preferredAdapter?.id ?? 'adapter_manual_relay',
     model: preferredAdapter?.defaultModel ?? 'human-relay',
+    reasoningLevel: preferredAdapter?.defaultLevel ?? 'auto',
     customModel: '',
     permissions: {
       canReadWorkspace: true,
@@ -186,6 +191,7 @@ export function PlayersView({
       description: p.description,
       adapterId: p.adapterId,
       model: isCustom ? '__custom__' : p.model,
+      reasoningLevel: p.reasoningLevel ?? 'auto',
       customModel: isCustom ? p.model : '',
       permissions: { ...p.permissions },
       isSupervisor: Boolean(p.isSupervisor),
@@ -332,6 +338,7 @@ export function PlayersView({
       ...prev,
       adapterId,
       model: nextAdapter?.defaultModel ?? prev.model,
+      reasoningLevel: nextAdapter?.defaultLevel ?? 'auto',
       customModel: '',
     }));
   };
@@ -361,6 +368,7 @@ export function PlayersView({
           description: draft.description.trim(),
           adapterId: draft.adapterId,
           model: resolvedModel,
+          reasoningLevel: draft.reasoningLevel,
           permissions: draft.permissions,
           isSupervisor: draft.isSupervisor,
         });
@@ -377,6 +385,7 @@ export function PlayersView({
           description: draft.description.trim(),
           adapterId: draft.adapterId,
           model: resolvedModel,
+          reasoningLevel: draft.reasoningLevel,
           permissions: draft.permissions,
           isSupervisor: draft.isSupervisor,
           syncToRooms: true,
@@ -937,6 +946,31 @@ export function PlayersView({
                       </option>
                     ))}
                     <option value="__custom__">Custom model ID...</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Model Level / Effort
+                  </label>
+                  <select
+                    value={draft.reasoningLevel}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        reasoningLevel: e.target.value as ReasoningLevel,
+                      }))
+                    }
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  >
+                    {REASONING_LEVEL_OPTIONS.filter(
+                      (opt) =>
+                        !selectedAdapter?.supportedLevels ||
+                        selectedAdapter.supportedLevels.includes(opt.id)
+                    ).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>

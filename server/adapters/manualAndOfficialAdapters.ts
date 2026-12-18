@@ -1,11 +1,19 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import path from 'path';
 import type {
   AdapterCapabilities,
   AdapterRuntimeType,
   AgentInstance,
+  MessageUsage,
   ProviderAdapterConfig,
   Room,
 } from '../../src/shared/types.ts';
-import { buildPortableRelayPacket } from './promptBuilder.ts';
+import {
+  buildPortableRelayPacket,
+  buildSystemPrompt,
+  buildTurnPrompt,
+} from './promptBuilder.ts';
+import { detectOfficialRuntimeBinary } from './runtimeDetect.ts';
 import type {
   AdapterHealthResult,
   AdapterStreamCallbacks,
@@ -14,9 +22,609 @@ import type {
   ProviderAdapter,
 } from './types.ts';
 
-function createRelayCapableAdapter(
+const WORKSPACE_CWD = path.resolve(process.cwd(), '.quorum-data', 'workspace');
+
+function spawnResolvedBinary(
+  resolvedPath: string,
+  args: string[],
+  cwd: string
+): ChildProcessWithoutNullStreams {
+  const ext = path.extname(resolvedPath).toLowerCase();
+  if (process.platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    return spawn(comspec, ['/d', '/s', '/c', resolvedPath, ...args], {
+      cwd,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  }
+  return spawn(resolvedPath, args, {
+    cwd,
+    shell: false,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
+function makeAbortError(): Error {
+  const err = new Error('Turn interrupted by human conductor.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function buildCombinedCliPrompt(input: AdapterTaskInput): string {
+  const system = buildSystemPrompt(input);
+  const turn = buildTurnPrompt(input);
+  return `${system}\n\n---\n\n${turn}`;
+}
+
+function runNdjsonCli(
+  resolvedPath: string,
+  args: string[],
+  stdinText: string,
+  signal: AbortSignal,
+  onLine: (line: string) => void,
+  onResult: () => { text: string; usage?: MessageUsage }
+): Promise<AdapterTaskResult> {
+  return new Promise((resolve, reject) => {
+    const startTime = Date.now();
+    if (signal.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const child = spawnResolvedBinary(resolvedPath, args, WORKSPACE_CWD);
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill error
+      }
+      reject(makeAbortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout.setEncoding('utf-8');
+    child.stdout.on('data', (chunk: string) => {
+      stdoutBuf += chunk;
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed) onLine(trimmed);
+      }
+    });
+
+    child.stderr.setEncoding('utf-8');
+    child.stderr.on('data', (chunk: string) => {
+      stderrBuf += chunk;
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      if (stdoutBuf.trim()) {
+        onLine(stdoutBuf.trim());
+      }
+
+      const { text, usage } = onResult();
+      if (code !== 0 && !text) {
+        const detail = stderrBuf.trim() || `Process exited with code ${code ?? 'unknown'}.`;
+        reject(new Error(detail));
+        return;
+      }
+
+      resolve({
+        kind: 'completed',
+        content: text.trim(),
+        usage: {
+          ...usage,
+          durationMs: Date.now() - startTime,
+        },
+      });
+    });
+
+    child.stdin.write(stdinText, 'utf-8');
+    child.stdin.end();
+  });
+}
+
+async function runClaudeCodeNative(
+  resolvedPath: string,
+  input: AdapterTaskInput,
+  callbacks: AdapterStreamCallbacks,
+  signal: AbortSignal
+): Promise<AdapterTaskResult> {
+  const level = input.agent.reasoningLevel;
+  const effort =
+    level && level !== 'auto' ? (level === 'minimal' ? 'low' : level) : undefined;
+  const rawModel = input.agent.model?.trim();
+  const mappedModel =
+    rawModel === 'claude-sonnet'
+      ? 'sonnet'
+      : rawModel === 'claude-opus'
+        ? 'opus'
+        : rawModel === 'claude-haiku'
+          ? 'haiku'
+          : rawModel;
+
+  callbacks.onStatus?.(
+    `Running local Claude Code CLI (${mappedModel || 'default'}${effort ? ` · ${effort}` : ''})`
+  );
+
+  let streamedText = '';
+  let fallbackResultText = '';
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+  if (mappedModel) {
+    args.push('--model', mappedModel);
+  }
+  if (effort) {
+    args.push('--effort', effort);
+  }
+
+  return runNdjsonCli(
+    resolvedPath,
+    args,
+    buildCombinedCliPrompt(input),
+    signal,
+    (line) => {
+      try {
+        const event = JSON.parse(line) as {
+          type?: string;
+          event?: {
+            type?: string;
+            delta?: { type?: string; text?: string };
+          };
+          delta?: { type?: string; text?: string };
+          message?: { content?: Array<{ type?: string; text?: string }> };
+          result?: string;
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+
+        const deltaObj =
+          event.type === 'stream_event' && event.event?.type === 'content_block_delta'
+            ? event.event.delta
+            : event.type === 'content_block_delta'
+              ? event.delta
+              : undefined;
+
+        if (deltaObj?.type === 'text_delta' && deltaObj.text) {
+          streamedText += deltaObj.text;
+          callbacks.onDelta(deltaObj.text);
+        } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+          for (const block of event.message.content) {
+            if (block.type === 'text' && block.text) {
+              const delta = block.text.startsWith(streamedText)
+                ? block.text.slice(streamedText.length)
+                : block.text;
+              if (delta) {
+                streamedText += delta;
+                callbacks.onDelta(delta);
+              }
+            }
+          }
+        } else if (event.type === 'result') {
+          if (typeof event.result === 'string' && event.result.trim()) {
+            fallbackResultText = event.result.trim();
+          }
+          if (event.usage) {
+            inputTokens = event.usage.input_tokens;
+            outputTokens = event.usage.output_tokens;
+          }
+        }
+      } catch {
+        // Ignore non-JSON diagnostic lines
+      }
+    },
+    () => ({
+      text: streamedText || fallbackResultText,
+      usage:
+        inputTokens !== undefined || outputTokens !== undefined
+          ? { inputTokens, outputTokens }
+          : undefined,
+    })
+  );
+}
+
+async function runCodexNative(
+  resolvedPath: string,
+  input: AdapterTaskInput,
+  callbacks: AdapterStreamCallbacks,
+  signal: AbortSignal
+): Promise<AdapterTaskResult> {
+  const level = input.agent.reasoningLevel;
+  const effortLabel = level && level !== 'auto' ? ` · ${level}` : '';
+  callbacks.onStatus?.(`Running local OpenAI Codex CLI (${input.agent.model}${effortLabel})`);
+
+  let fullText = '';
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+
+  const args = ['exec', '--json', '--skip-git-repo-check'];
+  if (!input.agent.permissions.canProposeEdits) {
+    args.push('--sandbox', 'read-only');
+  }
+  const model = input.agent.model?.trim();
+  if (model && model !== 'codex-default') {
+    args.push('--model', model);
+  }
+  if (level && level !== 'auto') {
+    const mappedLevel = level === 'minimal' ? 'low' : level;
+    args.push('-c', `model_reasoning_effort=${mappedLevel}`);
+  }
+  args.push('-');
+
+  return runNdjsonCli(
+    resolvedPath,
+    args,
+    buildCombinedCliPrompt(input),
+    signal,
+    (line) => {
+      try {
+        const event = JSON.parse(line) as {
+          type?: string;
+          item?: { type?: string; text?: string };
+          msg?: { type?: string; message?: string };
+          delta?: string;
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+
+        if (
+          (event.type === 'item.completed' || event.type === 'item.updated') &&
+          event.item?.type === 'agent_message' &&
+          typeof event.item.text === 'string'
+        ) {
+          const delta = event.item.text.startsWith(fullText)
+            ? event.item.text.slice(fullText.length)
+            : event.item.text;
+          if (delta) {
+            fullText += delta;
+            callbacks.onDelta(delta);
+          }
+        } else if (event.msg?.type === 'agent_message' && typeof event.msg.message === 'string') {
+          fullText += event.msg.message;
+          callbacks.onDelta(event.msg.message);
+        } else if (typeof event.delta === 'string' && event.delta) {
+          fullText += event.delta;
+          callbacks.onDelta(event.delta);
+        } else if (event.type === 'turn.completed' && event.usage) {
+          inputTokens = event.usage.input_tokens;
+          outputTokens = event.usage.output_tokens;
+        }
+      } catch {
+        // Ignore non-JSON diagnostic lines
+      }
+    },
+    () => ({
+      text: fullText,
+      usage:
+        inputTokens !== undefined || outputTokens !== undefined
+          ? { inputTokens, outputTokens }
+          : undefined,
+    })
+  );
+}
+
+function resolveAntigravityPrintArgs(
+  modelRaw: string | undefined,
+  level: AgentInstance['reasoningLevel'],
+  promptText: string
+): string[] {
+  const model = (modelRaw || '').trim();
+  const effortSuffixRegex = /-(minimal|low|medium|high|xhigh|max)$/i;
+  const args = ['--output-format', 'stream-json'];
+
+  const normalizedEffort =
+    level && level !== 'auto'
+      ? level === 'minimal'
+        ? 'low'
+        : level
+      : undefined;
+
+  if (model && model !== 'antigravity-agent' && model !== 'antigravity-fast') {
+    if (effortSuffixRegex.test(model) && normalizedEffort) {
+      // agy rejects combining suffixed model IDs (e.g. gemini-4-hydrogen-medium) with --effort,
+      // so map the requested level onto the matching model variant suffix directly.
+      const mappedSuffix = normalizedEffort === 'max' ? 'xhigh' : normalizedEffort;
+      args.push('--model', model.replace(effortSuffixRegex, `-${mappedSuffix}`));
+    } else {
+      args.push('--model', model);
+      if (normalizedEffort) {
+        args.push('--effort', normalizedEffort);
+      }
+    }
+  } else if (normalizedEffort) {
+    args.push('--effort', normalizedEffort);
+  }
+
+  args.push('-p', promptText);
+  return args;
+}
+
+async function runAntigravityAcpNative(
+  resolvedPath: string,
+  input: AdapterTaskInput,
+  callbacks: AdapterStreamCallbacks,
+  signal: AbortSignal
+): Promise<AdapterTaskResult> {
+  const model = input.agent.model?.trim();
+  const level = input.agent.reasoningLevel;
+  const fullPrompt = buildCombinedCliPrompt(input);
+  const usePrintMode =
+    fullPrompt.length <= 28_000 &&
+    ((Boolean(model) && model !== 'antigravity-agent' && model !== 'antigravity-fast') ||
+      (Boolean(level) && level !== 'auto'));
+
+  if (usePrintMode) {
+    callbacks.onStatus?.(
+      `Streaming via Google Antigravity CLI (${model || 'default'}${
+        level && level !== 'auto' ? ` · ${level}` : ''
+      })`
+    );
+
+    const args = resolveAntigravityPrintArgs(model, level, fullPrompt);
+    let streamedText = '';
+    let fallbackResultText = '';
+    let resultError: string | undefined;
+    let inputTokens: number | undefined;
+    let outputTokens: number | undefined;
+
+    return runNdjsonCli(
+      resolvedPath,
+      args,
+      '',
+      signal,
+      (line) => {
+        try {
+          const payload = JSON.parse(line) as {
+            event?: string;
+            step_update?: {
+              step_type?: string;
+              text_delta?: string;
+              usage?: { input_tokens?: number; output_tokens?: number };
+            };
+            result?: {
+              status?: string;
+              response?: string;
+              error?: string;
+              usage?: { input_tokens?: number; output_tokens?: number };
+            };
+          };
+
+          if (payload.event === 'step_update' && payload.step_update) {
+            if (
+              payload.step_update.step_type === 'agent_response' &&
+              typeof payload.step_update.text_delta === 'string' &&
+              payload.step_update.text_delta
+            ) {
+              streamedText += payload.step_update.text_delta;
+              callbacks.onDelta(payload.step_update.text_delta);
+            }
+            if (payload.step_update.usage) {
+              inputTokens = payload.step_update.usage.input_tokens;
+              outputTokens = payload.step_update.usage.output_tokens;
+            }
+          } else if (payload.event === 'result' && payload.result) {
+            if (payload.result.status === 'ERROR' && payload.result.error) {
+              resultError = payload.result.error;
+            }
+            if (typeof payload.result.response === 'string' && payload.result.response.trim()) {
+              fallbackResultText = payload.result.response.trim();
+            }
+            if (payload.result.usage) {
+              inputTokens = payload.result.usage.input_tokens;
+              outputTokens = payload.result.usage.output_tokens;
+            }
+          }
+        } catch {
+          // Ignore non-JSON lines
+        }
+      },
+      () => {
+        if (resultError && !streamedText && !fallbackResultText) {
+          throw new Error(resultError);
+        }
+        return {
+          text: streamedText || fallbackResultText,
+          usage:
+            inputTokens !== undefined || outputTokens !== undefined
+              ? { inputTokens, outputTokens }
+              : undefined,
+        };
+      }
+    );
+  }
+
+  callbacks.onStatus?.(`Streaming via Google Antigravity ACP (${input.agent.model})`);
+
+  return new Promise((resolve, reject) => {
+    const startTime = Date.now();
+    if (signal.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const child = spawnResolvedBinary(resolvedPath, ['acp'], WORKSPACE_CWD);
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let fullText = '';
+    let acpSessionId: string | null = null;
+    let settled = false;
+
+    const sendRpc = (payload: Record<string, unknown>) => {
+      child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf-8');
+    };
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+      if (err) reject(err);
+      else {
+        resolve({
+          kind: 'completed',
+          content: fullText.trim(),
+          usage: { durationMs: Date.now() - startTime },
+        });
+      }
+    };
+
+    const onAbort = () => {
+      if (acpSessionId) {
+        try {
+          sendRpc({
+            jsonrpc: '2.0',
+            method: 'session/cancel',
+            params: { sessionId: acpSessionId },
+          });
+        } catch {
+          // Ignore
+        }
+      }
+      finish(makeAbortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout.setEncoding('utf-8');
+    child.stdout.on('data', (chunk: string) => {
+      stdoutBuf += chunk;
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: {
+              update?: {
+                sessionUpdate?: string;
+                content?: { type?: string; text?: string };
+                delta?: string;
+              };
+            };
+            result?: { sessionId?: string; stopReason?: string };
+            error?: { message?: string };
+          };
+
+          if (msg.error) {
+            finish(new Error(msg.error.message || 'Antigravity ACP error.'));
+            return;
+          }
+
+          if (msg.id === 1 && msg.result) {
+            sendRpc({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'session/new',
+              params: { cwd: WORKSPACE_CWD, mcpServers: [] },
+            });
+          } else if (msg.id === 2 && msg.result?.sessionId) {
+            acpSessionId = msg.result.sessionId;
+            sendRpc({
+              jsonrpc: '2.0',
+              id: 3,
+              method: 'session/prompt',
+              params: {
+                sessionId: acpSessionId,
+                prompt: [{ type: 'text', text: buildCombinedCliPrompt(input) }],
+              },
+            });
+          } else if (msg.method === 'session/update' && msg.params?.update) {
+            const u = msg.params.update;
+            const delta =
+              u.sessionUpdate === 'agent_message_chunk'
+                ? u.content?.text ?? u.delta ?? ''
+                : '';
+            if (delta) {
+              fullText += delta;
+              callbacks.onDelta(delta);
+            }
+          } else if (msg.id === 3 && msg.result) {
+            finish();
+            return;
+          }
+        } catch {
+          // Ignore non-JSON lines
+        }
+      }
+    });
+
+    child.stderr.setEncoding('utf-8');
+    child.stderr.on('data', (chunk: string) => {
+      stderrBuf += chunk;
+    });
+
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => {
+      if (!settled) {
+        if (fullText.trim() && code === 0) {
+          finish();
+        } else {
+          finish(
+            new Error(
+              stderrBuf.trim() || `Antigravity ACP exited unexpectedly (code ${code ?? 'unknown'}).`
+            )
+          );
+        }
+      }
+    });
+
+    sendRpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'quorum', version: '0.1.0' },
+      },
+    });
+  });
+}
+
+function createRelayOrNativeAdapter(
   runtimeType: AdapterRuntimeType,
-  relayExplanation: (config: ProviderAdapterConfig) => string
+  relayExplanation: (config: ProviderAdapterConfig) => string,
+  nativeRunner?: (
+    resolvedPath: string,
+    input: AdapterTaskInput,
+    callbacks: AdapterStreamCallbacks,
+    signal: AbortSignal
+  ) => Promise<AdapterTaskResult>
 ): ProviderAdapter {
   return {
     runtimeType,
@@ -35,8 +643,16 @@ function createRelayCapableAdapter(
 
     async submitTask(
       input: AdapterTaskInput,
-      callbacks: AdapterStreamCallbacks
+      callbacks: AdapterStreamCallbacks,
+      signal: AbortSignal
     ): Promise<AdapterTaskResult> {
+      if (nativeRunner && input.config.authMode === 'native_runtime') {
+        const binaryCheck = detectOfficialRuntimeBinary(input.config.localBinaryName);
+        if (binaryCheck.detected && binaryCheck.resolvedPath) {
+          return nativeRunner(binaryCheck.resolvedPath, input, callbacks, signal);
+        }
+      }
+
       callbacks.onStatus?.(`Prepared neutral context packet for ${input.agent.name}`);
       return {
         kind: 'manual_relay_required',
@@ -56,38 +672,153 @@ function createRelayCapableAdapter(
           detail: 'Neutral Manual Relay is active and requires zero external credentials.',
         };
       }
+
+      const binaryCheck = detectOfficialRuntimeBinary(config.localBinaryName);
+      if (binaryCheck.detected && binaryCheck.resolvedPath) {
+        return {
+          status: config.authMode === 'native_runtime' ? 'ready' : 'relay_ready',
+          detail:
+            config.authMode === 'native_runtime'
+              ? `Official binary detected at ${binaryCheck.resolvedPath} and ready via ${config.protocol}.`
+              : `Official binary detected at ${binaryCheck.resolvedPath}. Click "Detect & Connect" to switch from Relay to native CLI execution.`,
+        };
+      }
+
       return {
         status: 'relay_ready',
-        detail: `Compliant ${config.protocol} adapter specification active. Copy assembled turn context into your local ${config.officialRuntime} session and relay responses cleanly.`,
+        detail: `Local "${config.localBinaryName}" CLI not found on PATH; compliant Manual Relay mode is ready for ${config.officialRuntime}.`,
       };
     },
 
     async terminateSession(): Promise<void> {
-      // Nothing to tear down
+      // Stateless per-turn subprocesses exit on completion or abort
     },
   };
 }
 
-export const manualRelayAdapter = createRelayCapableAdapter(
+export const manualRelayAdapter = createRelayOrNativeAdapter(
   'manual_relay',
   () =>
     'Neutral Manual Conductor turn: copy the assembled context prompt to any AI tool (ChatGPT, Claude, Gemini, Codex, Ollama) or write a response directly, then submit it into the room.'
 );
 
-export const codexAcpAdapter = createRelayCapableAdapter(
+export const codexAcpAdapter = createRelayOrNativeAdapter(
   'codex_acp',
   (cfg) =>
-    `Official OpenAI Codex adapter (${cfg.cliCommand ?? 'codex --json'}) is operating in compliant Manual Relay mode inside this container. Run this context in your local Codex CLI/IDE session and paste the output below.`
+    `Official OpenAI Codex adapter (${cfg.cliCommand ?? 'codex exec --json'}) is operating in compliant Manual Relay mode. Run this context in your local Codex CLI/IDE session and paste the output below, or connect a local \`codex\` binary.`,
+  runCodexNative
 );
 
-export const antigravitySdkAdapter = createRelayCapableAdapter(
+export const antigravitySdkAdapter = createRelayOrNativeAdapter(
   'antigravity_sdk',
   (cfg) =>
-    `Official Google Antigravity adapter (${cfg.cliCommand ?? 'agy acp --stdio'}) is operating in compliant Manual Relay mode inside this container. Run this context in your local Antigravity runtime and paste the output below.`
+    `Official Google Antigravity adapter (${cfg.cliCommand ?? 'agy acp'}) is operating in compliant Manual Relay mode. Run this context in your local Antigravity runtime and paste the output below, or connect a local \`agy\` binary.`,
+  runAntigravityAcpNative
 );
 
-export const claudeCodeAdapter = createRelayCapableAdapter(
+export const claudeCodeAdapter = createRelayOrNativeAdapter(
   'claude_code_headless',
   (cfg) =>
-    `Official Anthropic Claude Code adapter (${cfg.cliCommand ?? 'claude -p --output-format stream-json'}) is operating in compliant Manual Relay mode inside this container. Run this context in your local Claude Code session and paste the output below.`
+    `Official Anthropic Claude Code adapter (${cfg.cliCommand ?? 'claude -p --output-format stream-json'}) is operating in compliant Manual Relay mode. Run this context in your local Claude Code session and paste the output below, or connect a local \`claude\` binary.`,
+  runClaudeCodeNative
 );
+
+export function checkNativeCliAuthStatus(
+  runtimeType: AdapterRuntimeType,
+  resolvedPath: string
+): Promise<{ checked: boolean; authenticated: boolean; detail?: string }> {
+  if (runtimeType !== 'codex_acp' && runtimeType !== 'claude_code_headless') {
+    return Promise.resolve({ checked: false, authenticated: true });
+  }
+
+  const args = runtimeType === 'claude_code_headless' ? ['auth', 'status'] : ['login', 'status'];
+
+  return new Promise((resolve) => {
+    const child = spawnResolvedBinary(resolvedPath, args, WORKSPACE_CWD);
+    let output = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+      resolve({ checked: false, authenticated: true });
+    }, 4000);
+
+    child.stdout.setEncoding('utf-8');
+    child.stderr.setEncoding('utf-8');
+    child.stdout.on('data', (d: string) => (output += d));
+    child.stderr.on('data', (d: string) => (output += d));
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve({ checked: false, authenticated: true });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const text = output.trim();
+
+      if (runtimeType === 'claude_code_headless') {
+        try {
+          const parsed = JSON.parse(text) as {
+            loggedIn?: boolean;
+            authMethod?: string;
+            email?: string;
+            subscriptionType?: string;
+          };
+          const loggedIn = Boolean(parsed.loggedIn);
+          const summary = loggedIn
+            ? [parsed.subscriptionType, parsed.authMethod, parsed.email].filter(Boolean).join(' · ') ||
+              'Logged in to Claude Code'
+            : 'Not signed in';
+          resolve({ checked: true, authenticated: loggedIn, detail: summary });
+          return;
+        } catch {
+          // Fall through to text check
+        }
+      }
+
+      const loggedIn = code === 0 && /logged in/i.test(text);
+      resolve({
+        checked: true,
+        authenticated: loggedIn,
+        detail: text || undefined,
+      });
+    });
+    child.stdin.end();
+  });
+}
+
+export function launchNativeCliLogin(
+  runtimeType: AdapterRuntimeType,
+  resolvedPath: string
+): boolean {
+  if (
+    runtimeType !== 'codex_acp' &&
+    runtimeType !== 'antigravity_sdk' &&
+    runtimeType !== 'claude_code_headless'
+  ) {
+    return false;
+  }
+
+  const loginArgs =
+    runtimeType === 'claude_code_headless' ? ['auth', 'login'] : ['login'];
+
+  if (process.platform === 'win32') {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const child = spawn(comspec, ['/c', 'start', '""', resolvedPath, ...loginArgs], {
+      detached: true,
+      stdio: 'ignore',
+      shell: false,
+    });
+    child.unref();
+    return true;
+  }
+
+  const child = spawn(resolvedPath, loginArgs, {
+    detached: true,
+    stdio: 'ignore',
+    shell: false,
+  });
+  child.unref();
+  return true;
+}

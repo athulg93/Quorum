@@ -8,19 +8,22 @@ import {
   LogIn,
   Pencil,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import type {
-  AgentInstance,
-  ApprovalRequest,
-  Artifact,
-  AuditEvent,
-  ProviderAdapterConfig,
-  Room,
+import {
+  REASONING_LEVEL_OPTIONS,
+  type AgentInstance,
+  type ApprovalRequest,
+  type Artifact,
+  type ProviderAdapterConfig,
+  type ReasoningLevel,
+  type Room,
+  type UsageReport,
 } from '../shared/types';
 
-export type InspectorTab = 'artifacts' | 'participants' | 'approvals' | 'protocol';
+export type InspectorTab = 'artifacts' | 'participants' | 'approvals' | 'usage';
 
 interface InspectorDrawerProps {
   room: Room;
@@ -29,13 +32,15 @@ interface InspectorDrawerProps {
   artifacts: Artifact[];
   approvals: ApprovalRequest[];
   adapters: ProviderAdapterConfig[];
-  auditEvents: AuditEvent[];
+  usageReport: UsageReport | null;
+  onRefreshUsage: () => Promise<void>;
   onEditAgent: (agent: AgentInstance) => void;
   onAddAgent: () => void;
   onOpenAssignPlayers: () => void;
   onRemoveAgent: (agentId: string) => void;
   onQuickSwapAdapter: (agentId: string, adapterId: string) => void;
   onQuickSwapModel: (agentId: string, model: string) => void;
+  onQuickSwapLevel: (agentId: string, level: ReasoningLevel) => void;
   onOpenVendorConnect: (adapterId?: string) => void;
   onProposeWorkspaceWrite: (artifact: Artifact, targetPath: string) => Promise<void>;
   onResolveApproval: (
@@ -61,13 +66,15 @@ export function InspectorDrawer({
   artifacts,
   approvals,
   adapters,
-  auditEvents,
+  usageReport,
+  onRefreshUsage,
   onEditAgent,
   onAddAgent,
   onOpenAssignPlayers,
   onRemoveAgent,
   onQuickSwapAdapter,
   onQuickSwapModel,
+  onQuickSwapLevel,
   onOpenVendorConnect,
   onProposeWorkspaceWrite,
   onResolveApproval,
@@ -75,13 +82,12 @@ export function InspectorDrawer({
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [targetPathDraft, setTargetPathDraft] = useState<Record<string, string>>({});
-  const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
   const [proposingId, setProposingId] = useState<string | null>(null);
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
 
   const roomArtifacts = artifacts.filter((a) => a.roomId === room.id);
   const roomApprovals = approvals.filter((a) => a.roomId === room.id);
   const pendingApprovalCount = roomApprovals.filter((a) => a.status === 'pending').length;
-  const roomEvents = auditEvents.filter((e) => !e.roomId || e.roomId === room.id).slice(0, 40);
 
   const handleCopy = async (id: string, text: string) => {
     try {
@@ -124,7 +130,7 @@ export function InspectorDrawer({
               { id: 'artifacts', label: 'Artifacts', count: roomArtifacts.length },
               { id: 'participants', label: 'Players', count: room.agents.length },
               { id: 'approvals', label: 'Gates', count: pendingApprovalCount },
-              { id: 'protocol', label: 'Log', count: roomEvents.length },
+              { id: 'usage', label: 'Usage', count: 0 },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -382,6 +388,29 @@ export function InspectorDrawer({
                           ))}
                         </select>
                       </div>
+
+                      <div>
+                        <label className="block text-[11px] text-slate-500 mb-1">
+                          Model Level / Effort
+                        </label>
+                        <select
+                          value={agent.reasoningLevel ?? 'auto'}
+                          onChange={(e) =>
+                            onQuickSwapLevel(agent.id, e.target.value as ReasoningLevel)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                        >
+                          {REASONING_LEVEL_OPTIONS.filter(
+                            (opt) =>
+                              !currentAdapter?.supportedLevels ||
+                              currentAdapter.supportedLevels.includes(opt.id)
+                          ).map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
 
                     <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap pt-1 border-t border-slate-100">
@@ -487,43 +516,157 @@ export function InspectorDrawer({
           </>
         )}
 
-        {activeTab === 'protocol' && (
-          <div className="space-y-2.5">
-            <p className="text-xs text-slate-500">
-              Chronological audit trail of neutral conductor actions, ACP permission envelopes, MCP workspace writes, and A2A artifact events.
-            </p>
-            {roomEvents.length === 0 ? (
-              <p className="text-xs text-slate-500 py-8 text-center">No events recorded yet.</p>
-            ) : (
-              roomEvents.map((ev) => {
-                const isOpen = expandedEventId === ev.id;
-                return (
-                  <div
-                    key={ev.id}
-                    className="bg-white border border-slate-200 rounded-lg overflow-hidden"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setExpandedEventId((prev) => (prev === ev.id ? null : ev.id))}
-                      className="w-full text-left px-3 py-2.5 hover:bg-slate-50 transition-colors cursor-pointer"
+        {activeTab === 'usage' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs text-slate-500">
+                Room token usage &amp; live provider quota remaining.
+              </div>
+              <button
+                type="button"
+                disabled={refreshingUsage}
+                onClick={async () => {
+                  setRefreshingUsage(true);
+                  try {
+                    await onRefreshUsage();
+                  } finally {
+                    setRefreshingUsage(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${refreshingUsage ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {/* Room Players Token Usage */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Players in This Chat
+              </div>
+              {(usageReport?.roomAgents ?? []).length === 0 ? (
+                <p className="text-xs text-slate-500 py-2">No players seated in this chat.</p>
+              ) : (
+                (usageReport?.roomAgents ?? []).map((ag) => {
+                  const total = ag.inputTokens + ag.outputTokens;
+                  return (
+                    <div
+                      key={ag.agentId}
+                      className="bg-white border border-slate-200 rounded-lg p-3 space-y-1.5"
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
-                        <span className="font-semibold text-slate-800">
-                          {ev.protocol} · {ev.method}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-display text-xs font-semibold text-slate-900 truncate">
+                          {ag.agentName}
                         </span>
-                        <span className="tabular-nums shrink-0">{formatTime(ev.timestamp)}</span>
+                        <span className="font-mono text-[11px] text-slate-600 tabular-nums shrink-0">
+                          {total.toLocaleString()} tok · {ag.turns} turn{ag.turns === 1 ? '' : 's'}
+                        </span>
                       </div>
-                      <p className="text-xs text-slate-700 mt-1 leading-snug">{ev.summary}</p>
-                    </button>
-                    {isOpen && (
-                      <pre className="px-3 py-2.5 border-t border-slate-100 bg-slate-50 text-[11px] font-mono text-slate-700 overflow-x-auto">
-                        {JSON.stringify(ev.payload, null, 2)}
-                      </pre>
-                    )}
+                      <div className="text-[11px] text-slate-500 flex items-center justify-between gap-2">
+                        <span className="font-mono truncate">
+                          {ag.model}
+                          {ag.reasoningLevel !== 'auto' ? ` · ${ag.reasoningLevel}` : ''}
+                        </span>
+                        <span className="font-mono tabular-nums shrink-0">
+                          in {ag.inputTokens.toLocaleString()} / out {ag.outputTokens.toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Provider Quota & Rate Limits (Onboarded providers used in this chat) */}
+            <div className="space-y-2 pt-2 border-t border-slate-200">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Onboarded Providers in This Chat
+              </div>
+              {(usageReport?.adapters ?? []).length === 0 ? (
+                <p className="text-xs text-slate-500 py-2">
+                  No onboarded external or local CLI providers are seated in this chat yet.
+                </p>
+              ) : (
+                (usageReport?.adapters ?? []).map((ad) => (
+                <div
+                  key={ad.adapterId}
+                  className="bg-white border border-slate-200 rounded-lg p-3 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-display text-xs font-semibold text-slate-900">
+                        {ad.adapterName}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {ad.planLabel ? `${ad.planLabel} · ` : ''}
+                        Session: {(ad.sessionInputTokens + ad.sessionOutputTokens).toLocaleString()} tok ({ad.sessionTurns} turns)
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 whitespace-nowrap">
+                      {ad.source === 'live_cli'
+                        ? 'Live CLI'
+                        : ad.source === 'local_telemetry'
+                          ? 'Local Quota'
+                          : ad.source === 'http_headers'
+                            ? 'Live Headers'
+                            : 'Session'}
+                    </span>
                   </div>
-                );
-              })
-            )}
+
+                  {ad.windows.length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      {ad.windows.map((win, idx) => {
+                        const rem = win.remainingPercent;
+                        const barTone =
+                          rem === undefined
+                            ? 'bg-slate-400'
+                            : rem >= 40
+                              ? 'bg-emerald-500'
+                              : rem >= 15
+                                ? 'bg-amber-500'
+                                : 'bg-red-500';
+                        return (
+                          <div key={idx} className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px] gap-2">
+                              <span className="text-slate-700 font-medium truncate">
+                                {win.label}
+                              </span>
+                              <span className="font-mono font-semibold text-slate-800 tabular-nums shrink-0">
+                                {rem !== undefined ? `${rem}% left` : win.detail}
+                              </span>
+                            </div>
+                            {rem !== undefined && (
+                              <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${barTone}`}
+                                  style={{ width: `${Math.max(2, Math.min(100, rem))}%` }}
+                                />
+                              </div>
+                            )}
+                            {(win.detail || win.resetsAt) && (
+                              <div className="text-[10px] text-slate-400 flex items-center justify-between gap-2">
+                                <span className="truncate">{win.detail || ''}</span>
+                                {win.resetsAt && (
+                                  <span className="shrink-0 tabular-nums">
+                                    Resets {new Date(win.resetsAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {ad.note && (
+                    <p className="text-[11px] text-slate-500 leading-snug">{ad.note}</p>
+                  )}
+                </div>
+              ))
+              )}
+            </div>
           </div>
         )}
       </div>

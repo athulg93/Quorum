@@ -22,7 +22,13 @@ interface VendorConnectModalProps {
     adapterId: string,
     mode: 'native_runtime' | 'relay_session' | 'server_env',
     accountLabel?: string
-  ) => Promise<{ binaryDetected?: boolean }>;
+  ) => Promise<{
+    binaryDetected?: boolean;
+    resolvedPath?: string;
+    authStatus?: { checked: boolean; authenticated: boolean; detail?: string };
+  }>;
+  onLaunchLogin: (adapterId: string) => Promise<{ command: string }>;
+  onSaveSecret: (key: string, value: string) => Promise<void>;
   onDisconnect: (adapterId: string) => Promise<void>;
   onAssignToAgent: (agentId: string, adapterId: string) => Promise<void>;
 }
@@ -42,6 +48,8 @@ export function VendorConnectModal({
   activeRoom,
   onClose,
   onConnect,
+  onLaunchLogin,
+  onSaveSecret,
   onDisconnect,
   onAssignToAgent,
 }: VendorConnectModalProps) {
@@ -55,8 +63,9 @@ export function VendorConnectModal({
       : selectableVendors[0]?.id ?? ''
   );
   const [accountLabel, setAccountLabel] = useState('');
+  const [secretInput, setSecretInput] = useState('');
   const [copiedCmd, setCopiedCmd] = useState(false);
-  const [busyMode, setBusyMode] = useState<'native' | 'relay' | 'disconnect' | null>(null);
+  const [busyMode, setBusyMode] = useState<'native' | 'relay' | 'login' | 'secret' | 'disconnect' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [assignedAgentId, setAssignedAgentId] = useState<string | null>(null);
 
@@ -73,6 +82,7 @@ export function VendorConnectModal({
   useEffect(() => {
     if (selected) {
       setAccountLabel(selected.connectedAccountLabel ?? '');
+      setSecretInput('');
       setFeedback(null);
     }
   }, [selected?.id]);
@@ -104,11 +114,57 @@ export function VendorConnectModal({
         );
       } else if (mode === 'native_runtime' && !res.binaryDetected && selected.localBinaryName) {
         setFeedback(
-          `The "${selected.localBinaryName}" CLI wasn't detected on this host PATH, so Quorum activated a compliant Relay Session for ${selected.name}. Install and run "${selected.loginCommand}" on your own machine when self-hosting locally, or choose a Direct Cloud API adapter instead.`
+          `The "${selected.localBinaryName}" CLI wasn't detected, so Quorum activated a compliant Relay Session for ${selected.name}. Install and run "${selected.loginCommand}" locally, or choose a Direct Cloud API adapter instead.`
+        );
+      } else if (mode === 'native_runtime' && res.authStatus?.checked && !res.authStatus.authenticated) {
+        setFeedback(
+          `Found ${selected.name} at ${res.resolvedPath ?? 'PATH'}, but you are not signed in yet. Click "Launch Terminal Sign-In" (or run "${selected.loginCommand}"), then click Detect & Connect again.`
+        );
+      } else if (mode === 'native_runtime' && res.resolvedPath) {
+        setFeedback(
+          `Connected ${selected.name} natively (${res.resolvedPath}${
+            res.authStatus?.detail ? ` · ${res.authStatus.detail}` : ''
+          }).`
         );
       } else {
         setFeedback(`Connected ${selected.name} session.`);
       }
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleSaveSecret = async (clear = false) => {
+    if (!selected.envVarName) return;
+    const val = clear ? '' : secretInput.trim();
+    if (!clear && !val) return;
+    setBusyMode('secret');
+    setFeedback(null);
+    try {
+      await onSaveSecret(selected.envVarName, val);
+      setSecretInput('');
+      setFeedback(
+        clear
+          ? `Cleared ${selected.envVarName} from local .env and live server memory.`
+          : `Saved ${selected.envVarName} to local .env and activated server-side streaming.`
+      );
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : `Failed to update ${selected.envVarName}.`);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleLaunchLogin = async () => {
+    setBusyMode('login');
+    setFeedback(null);
+    try {
+      const res = await onLaunchLogin(selected.id);
+      setFeedback(
+        `Opened a terminal window running "${res.command}". Complete sign-in there, then click "Detect & Connect ${selected.name}".`
+      );
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to launch terminal sign-in.');
     } finally {
       setBusyMode(null);
     }
@@ -283,27 +339,56 @@ export function VendorConnectModal({
                   <span>Server Environment Configuration</span>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  This adapter streams directly from the official {selected.provider} API on the server—no local CLI installation needed. Set{' '}
+                  This adapter streams directly from the official {selected.provider} API on the server—no local CLI installation needed. Save{' '}
                   <code className="font-mono text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded">
                     {selected.envVarName}
                   </code>{' '}
-                  in <strong>Settings &gt; Secrets</strong> (or in your local <code className="font-mono">.env</code> file when self-hosting), then click verify below.
+                  below (stored in your local <code className="font-mono">.env</code> file, never in browser storage) or verify an existing environment variable.
                 </p>
                 <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
                   <span className="font-medium text-slate-800">Current status: </span>
                   {selected.statusDetail}
                 </div>
+                {selected.envVarName && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={secretInput}
+                      onChange={(e) => setSecretInput(e.target.value)}
+                      placeholder={`Paste ${selected.envVarName} to save to .env`}
+                      className="flex-1 min-w-0 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyMode !== null || !secretInput.trim()}
+                      onClick={() => void handleSaveSecret(false)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{busyMode === 'secret' ? 'Saving...' : 'Save to .env'}</span>
+                    </button>
+                    {isConnected && (
+                      <button
+                        type="button"
+                        disabled={busyMode !== null}
+                        onClick={() => void handleSaveSecret(true)}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-red-700 bg-white hover:bg-red-50 border border-red-200 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                      >
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+                )}
                 <button
                   type="button"
                   disabled={busyMode !== null}
                   onClick={() => void handleConnect('server_env')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md cursor-pointer"
                 >
                   <LogIn className="w-3.5 h-3.5" />
                   <span>
                     {busyMode === 'relay'
                       ? 'Checking server secret...'
-                      : `Verify ${selected.envVarName}`}
+                      : `Re-verify ${selected.envVarName}`}
                   </span>
                 </button>
               </div>
@@ -323,6 +408,31 @@ export function VendorConnectModal({
                 </div>
 
                 {/* Method 1: Official Local CLI Sign-In */}
+                {selected.runtimeType === 'ollama_http' && (
+                  <div className="p-4 rounded-lg border border-slate-200 bg-white space-y-2.5">
+                    <div className="text-xs font-semibold text-slate-800">
+                      Local Ollama Endpoint (<code className="font-mono">OLLAMA_BASE_URL</code>)
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="url"
+                        value={secretInput}
+                        onChange={(e) => setSecretInput(e.target.value)}
+                        placeholder={selected.endpointUrl || 'http://127.0.0.1:11434'}
+                        className="flex-1 min-w-0 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
+                      />
+                      <button
+                        type="button"
+                        disabled={busyMode !== null || !secretInput.trim()}
+                        onClick={() => void handleSaveSecret(false)}
+                        className="px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                      >
+                        {busyMode === 'secret' ? 'Saving...' : 'Save URL'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="p-4 rounded-lg border border-slate-200 bg-white space-y-3">
                   <div className="flex items-center gap-2 text-sm font-display font-semibold text-slate-900">
                     <Terminal className="w-4 h-4 text-slate-500" />
@@ -362,6 +472,19 @@ export function VendorConnectModal({
                           : `Detect & Connect ${selected.name}`}
                       </span>
                     </button>
+                    {selected.runtimeType !== 'ollama_http' && selected.loginCommand && (
+                      <button
+                        type="button"
+                        disabled={busyMode !== null}
+                        onClick={() => void handleLaunchLogin()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>
+                          {busyMode === 'login' ? 'Opening terminal...' : 'Launch Terminal Sign-In'}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busyMode !== null}

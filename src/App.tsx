@@ -9,10 +9,10 @@ import {
   BookOpen,
   FolderKanban,
   GitBranch,
-  LogIn,
   MessageSquare,
   Plus,
   RotateCcw,
+  ScrollText,
   Search,
   Settings,
   Trash2,
@@ -22,6 +22,7 @@ import {
 import { api, type HydratedState } from './api/client';
 import { AdaptersView } from './components/AdaptersView';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
+import { LogsView } from './components/LogsView';
 import { PlayersView } from './components/PlayersView';
 import {
   AgentEditorModal,
@@ -40,10 +41,12 @@ import {
   type Artifact,
   type Message,
   type PlayerProfile,
+  type ReasoningLevel,
   type Room,
+  type UsageReport,
 } from './shared/types';
 
-type ActiveSection = 'players' | 'rooms' | 'workflows' | 'workspace' | 'adapters' | 'standards';
+type ActiveSection = 'players' | 'rooms' | 'workflows' | 'workspace' | 'adapters' | 'standards' | 'logs';
 
 export default function App() {
   const [state, setState] = useState<HydratedState | null>(null);
@@ -57,6 +60,7 @@ export default function App() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('participants');
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const [usageReport, setUsageReport] = useState<UsageReport | null>(null);
 
   const isFocusMode = section === 'rooms' && !leftSidebarOpen && !inspectorOpen;
 
@@ -126,6 +130,21 @@ export default function App() {
     if (!state) return null;
     return state.rooms.find((r) => r.id === activeRoomId) ?? state.rooms[0] ?? null;
   }, [state, activeRoomId]);
+
+  const refreshUsage = useCallback(async (roomId?: string, forceRefresh = false) => {
+    try {
+      const report = await api.getUsageReport(roomId, forceRefresh);
+      setUsageReport(report);
+    } catch {
+      // Non-fatal usage polling error
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeRoom?.id) {
+      void refreshUsage(activeRoom.id);
+    }
+  }, [activeRoom?.id, refreshUsage]);
 
   // Live SSE subscription for active chat orchestration updates (authenticated via single-use ticket)
   useEffect(() => {
@@ -222,6 +241,9 @@ export default function App() {
               data.type === 'run.done'
             ) {
               void refreshState();
+              if (data.type === 'run.done') {
+                void refreshUsage(roomId);
+              }
             } else if (data.type === 'run.error' && data.error) {
               setBannerError(data.error);
               void refreshState();
@@ -283,7 +305,12 @@ export default function App() {
     const adapter = state.adapters.find((a) => a.id === adapterId);
     const nextAgents = activeRoom.agents.map((a) =>
       a.id === agentId
-        ? { ...a, adapterId, model: adapter?.defaultModel ?? a.model }
+        ? {
+            ...a,
+            adapterId,
+            model: adapter?.defaultModel ?? a.model,
+            reasoningLevel: adapter?.defaultLevel ?? 'auto',
+          }
         : a
     );
     await handleUpdateRoom({ agents: nextAgents });
@@ -293,6 +320,14 @@ export default function App() {
     if (!activeRoom) return;
     const nextAgents = activeRoom.agents.map((a) =>
       a.id === agentId ? { ...a, model } : a
+    );
+    await handleUpdateRoom({ agents: nextAgents });
+  };
+
+  const handleQuickSwapLevel = async (agentId: string, reasoningLevel: ReasoningLevel) => {
+    if (!activeRoom) return;
+    const nextAgents = activeRoom.agents.map((a) =>
+      a.id === agentId ? { ...a, reasoningLevel } : a
     );
     await handleUpdateRoom({ agents: nextAgents });
   };
@@ -314,6 +349,7 @@ export default function App() {
       customInstructions: player.description,
       adapterId: player.adapterId,
       model: player.model,
+      reasoningLevel: player.reasoningLevel ?? 'auto',
       permissions: { ...player.permissions },
       sessionId: `sess_${Math.random().toString(36).slice(2, 9)}`,
       individualContext: '',
@@ -504,32 +540,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Connect Vendors Trigger */}
-        <div className="px-2.5 pt-2.5 pb-1 border-t border-slate-200 shrink-0">
-          <button
-            type="button"
-            onClick={() => setVendorModal({ open: true, adapterId: 'adapter_openai_api' })}
-            className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-md transition-colors cursor-pointer"
-          >
-            <span className="flex items-center gap-2">
-              <LogIn className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span>Connect Vendors</span>
-            </span>
-            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-              {
-                state.adapters.filter(
-                  (a) =>
-                    a.runtimeType !== 'manual_relay' &&
-                    (a.status === 'ready' || a.status === 'relay_ready')
-                ).length
-              }
-              /{state.adapters.filter((a) => a.runtimeType !== 'manual_relay').length}
-            </span>
-          </button>
-        </div>
-
         {/* Secondary Platform Layers */}
-        <nav className="p-2.5 space-y-0.5 shrink-0">
+        <nav className="p-2.5 space-y-0.5 border-t border-slate-200 shrink-0">
           {(
             [
               { id: 'adapters', label: 'Vendors & Models', icon: Blocks },
@@ -539,19 +551,38 @@ export default function App() {
           ).map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
+            const connectedCount =
+              item.id === 'adapters'
+                ? state.adapters.filter(
+                    (a) =>
+                      a.runtimeType !== 'manual_relay' &&
+                      (a.status === 'ready' || a.status === 'relay_ready')
+                  ).length
+                : null;
+            const totalVendors =
+              item.id === 'adapters'
+                ? state.adapters.filter((a) => a.runtimeType !== 'manual_relay').length
+                : null;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => navigateSection(item.id)}
-                className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                   active
                     ? 'bg-white text-blue-700 border border-slate-200'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-white/60 border border-transparent'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex items-center gap-2 min-w-0">
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {connectedCount !== null && totalVendors !== null && (
+                  <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                    {connectedCount}/{totalVendors}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -564,7 +595,7 @@ export default function App() {
             type="button"
             onClick={() => setSettingsMenuOpen((prev) => !prev)}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-              settingsMenuOpen || section === 'standards'
+              settingsMenuOpen || section === 'standards' || section === 'logs'
                 ? 'bg-white text-slate-900 border border-slate-200'
                 : 'text-slate-500 hover:text-slate-900 hover:bg-white/70 border border-transparent'
             }`}
@@ -579,6 +610,18 @@ export default function App() {
               <div className="px-3 py-1.5 text-[10px] font-medium text-slate-400 border-b border-slate-100">
                 Developer & Workspace
               </div>
+              <button
+                type="button"
+                onClick={() => navigateSection('logs')}
+                className={`w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition-colors cursor-pointer ${
+                  section === 'logs'
+                    ? 'bg-blue-50 text-blue-700 font-medium'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <ScrollText className="w-3.5 h-3.5 shrink-0" />
+                <span>Protocol &amp; Audit Logs</span>
+              </button>
               <button
                 type="button"
                 onClick={() => navigateSection('standards')}
@@ -686,6 +729,7 @@ export default function App() {
                 onEditAgent={(agent) => setEditingAgent({ open: true, agent })}
                 onQuickSwapAdapter={handleQuickSwapAdapter}
                 onQuickSwapModel={handleQuickSwapModel}
+                onQuickSwapLevel={handleQuickSwapLevel}
                 onUpdateRoom={handleUpdateRoom}
                 onSendMessage={async (payload) => {
                   try {
@@ -751,7 +795,8 @@ export default function App() {
                   artifacts={state.artifacts}
                   approvals={state.approvals}
                   adapters={state.adapters}
-                  auditEvents={state.auditEvents}
+                  usageReport={usageReport}
+                  onRefreshUsage={() => refreshUsage(activeRoom.id, true)}
                   onEditAgent={(agent) => setEditingAgent({ open: true, agent })}
                   onAddAgent={() => setEditingAgent({ open: true, agent: null })}
                   onOpenAssignPlayers={() => setAssignPlayersOpen(true)}
@@ -761,6 +806,9 @@ export default function App() {
                   }
                   onQuickSwapModel={(agentId, model) =>
                     void handleQuickSwapModel(agentId, model)
+                  }
+                  onQuickSwapLevel={(agentId, level) =>
+                    void handleQuickSwapLevel(agentId, level)
                   }
                   onOpenVendorConnect={(adapterId) =>
                     setVendorModal({ open: true, adapterId: adapterId ?? 'adapter_openai_api' })
@@ -865,6 +913,10 @@ export default function App() {
                 await api.checkAdapterHealth(adapterId);
                 await refreshState();
               }}
+              onRefreshModels={async (adapterId) => {
+                await api.refreshAdapterModels(adapterId);
+                await refreshState();
+              }}
               onOpenConnectModal={(adapterId) =>
                 setVendorModal({ open: true, adapterId })
               }
@@ -877,6 +929,14 @@ export default function App() {
 
           {section === 'standards' && (
             <StandardsView
+              rooms={state.rooms}
+              activeRoomId={activeRoom?.id ?? null}
+              auditEvents={state.auditEvents}
+            />
+          )}
+
+          {section === 'logs' && (
+            <LogsView
               rooms={state.rooms}
               activeRoomId={activeRoom?.id ?? null}
               auditEvents={state.auditEvents}
@@ -944,7 +1004,19 @@ export default function App() {
         onConnect={async (adapterId, mode, accountLabel) => {
           const res = await api.connectAdapter(adapterId, { mode, accountLabel });
           await refreshState();
-          return { binaryDetected: res.binaryCheck?.detected };
+          return {
+            binaryDetected: res.binaryCheck?.detected,
+            resolvedPath: res.binaryCheck?.resolvedPath,
+            authStatus: res.authStatus,
+          };
+        }}
+        onLaunchLogin={async (adapterId) => {
+          const res = await api.launchAdapterLogin(adapterId);
+          return { command: res.command };
+        }}
+        onSaveSecret={async (key, value) => {
+          await api.saveSecret(key, value);
+          await refreshState();
         }}
         onDisconnect={async (adapterId) => {
           await api.disconnectAdapter(adapterId);

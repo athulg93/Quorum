@@ -3,11 +3,13 @@ import { Check, Plus, Search, UserPlus, X } from 'lucide-react';
 import {
   BUILT_IN_ROLES,
   COLLABORATION_MODES,
+  REASONING_LEVEL_OPTIONS,
   SENIORITY_LEVELS,
   type AgentInstance,
   type CollaborationMode,
   type PlayerProfile,
   type ProviderAdapterConfig,
+  type ReasoningLevel,
   type WorkflowDefinition,
   type WorkspaceFileEntry,
 } from '../shared/types';
@@ -27,6 +29,7 @@ export function playerToAgentInstance(player: PlayerProfile): Partial<AgentInsta
     customInstructions: player.description,
     adapterId: player.adapterId,
     model: player.model,
+    reasoningLevel: player.reasoningLevel ?? 'auto',
     permissions: { ...player.permissions },
     isSupervisor: Boolean(player.isSupervisor),
     individualContext: '',
@@ -628,6 +631,9 @@ export function AgentEditorModal({
       ? '__custom__'
       : initialAgent?.model ?? defaultAdapter?.defaultModel ?? 'human-relay'
   );
+  const [reasoningLevel, setReasoningLevel] = useState<ReasoningLevel>(
+    initialAgent?.reasoningLevel ?? defaultAdapter?.defaultLevel ?? 'auto'
+  );
   const [customModel, setCustomModel] = useState(
     initialModelIsCustom ? initialAgent?.model ?? '' : ''
   );
@@ -678,6 +684,7 @@ export function AgentEditorModal({
         tags: initialAgent?.tags ?? [],
         adapterId,
         model: resolvedModel,
+        reasoningLevel,
         customInstructions: customInstructions.trim(),
         individualContext: individualContext.trim(),
         isSupervisor,
@@ -754,7 +761,7 @@ export function AgentEditorModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Provider / Runtime
@@ -767,6 +774,7 @@ export function AgentEditorModal({
                   const found = adapters.find((a) => a.id === nextId);
                   if (found) {
                     setModel(found.defaultModel);
+                    setReasoningLevel(found.defaultLevel ?? 'auto');
                     setCustomModel('');
                   }
                 }}
@@ -793,6 +801,27 @@ export function AgentEditorModal({
                   </option>
                 ))}
                 <option value="__custom__">Custom model ID...</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Model Level / Effort
+              </label>
+              <select
+                value={reasoningLevel}
+                onChange={(e) => setReasoningLevel(e.target.value as ReasoningLevel)}
+                className="w-full px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                {REASONING_LEVEL_OPTIONS.filter(
+                  (opt) =>
+                    !selectedAdapter?.supportedLevels ||
+                    selectedAdapter.supportedLevels.includes(opt.id)
+                ).map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
           </div>

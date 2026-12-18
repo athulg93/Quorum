@@ -7,7 +7,9 @@ import type {
   ProviderAdapterConfig,
   QueuedTurn,
   QuorumStoreState,
+  ReasoningLevel,
   Room,
+  UsageReport,
   WorkflowDefinition,
   WorkspaceFileDetail,
   WorkspaceFileEntry,
@@ -99,6 +101,7 @@ export const api = {
     description: string;
     adapterId: string;
     model: string;
+    reasoningLevel?: ReasoningLevel;
     permissions?: AgentInstance['permissions'];
     isSupervisor?: boolean;
   }) =>
@@ -112,7 +115,16 @@ export const api = {
     patch: Partial<
       Pick<
         PlayerProfile,
-        'name' | 'role' | 'seniority' | 'tags' | 'description' | 'adapterId' | 'model' | 'permissions' | 'isSupervisor'
+        | 'name'
+        | 'role'
+        | 'seniority'
+        | 'tags'
+        | 'description'
+        | 'adapterId'
+        | 'model'
+        | 'reasoningLevel'
+        | 'permissions'
+        | 'isSupervisor'
       >
     > & { syncToRooms?: boolean }
   ) =>
@@ -253,15 +265,48 @@ export const api = {
     requestJson<{
       adapter: ProviderAdapterConfig;
       binaryCheck?: { binaryName: string; detected: boolean; resolvedPath?: string };
+      authStatus?: { checked: boolean; authenticated: boolean; detail?: string };
     }>(`/api/v1/adapters/${adapterId}/connect`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
+  launchAdapterLogin: (adapterId: string) =>
+    requestJson<{ launched: boolean; resolvedPath: string; command: string }>(
+      `/api/v1/adapters/${adapterId}/login`,
+      { method: 'POST' }
+    ),
+
+  refreshAdapterModels: (adapterId: string) =>
+    requestJson<{ adapter: ProviderAdapterConfig }>(
+      `/api/v1/adapters/${adapterId}/models/refresh`,
+      { method: 'POST' }
+    ),
+
+  getUsageReport: (roomId?: string, forceRefresh = false) => {
+    const params = new URLSearchParams();
+    if (roomId) params.set('roomId', roomId);
+    if (forceRefresh) params.set('refresh', '1');
+    const qs = params.toString();
+    return requestJson<UsageReport>(qs ? `/api/v1/usage?${qs}` : '/api/v1/usage');
+  },
+
   disconnectAdapter: (adapterId: string) =>
     requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${adapterId}/disconnect`, {
       method: 'POST',
     }),
+
+  getSecretsStatus: () =>
+    requestJson<{ secrets: Record<string, boolean> }>('/api/v1/secrets'),
+
+  saveSecret: (key: string, value: string) =>
+    requestJson<{ secrets: Record<string, boolean>; adapters: ProviderAdapterConfig[] }>(
+      '/api/v1/secrets',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ key, value }),
+      }
+    ),
 
   addCustomRole: (role: string) =>
     requestJson<{ customRoles: string[] }>('/api/v1/roles', {
