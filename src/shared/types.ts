@@ -155,6 +155,14 @@ export interface AgentInstance {
   isSupervisor?: boolean;
 }
 
+export type QueuedTurnStatus =
+  | 'queued'
+  | 'running'
+  | 'awaiting_manual_relay'
+  | 'awaiting_approval'
+  | 'interrupted'
+  | 'failed';
+
 export interface QueuedTurn {
   id: string;
   type: 'agent' | 'approval_gate';
@@ -164,6 +172,13 @@ export interface QueuedTurn {
   directive: string;
   handoffFromMessageId?: string;
   requireApprovalAfter?: boolean;
+  status?: QueuedTurnStatus;
+  attempts?: number;
+  lastError?: string;
+  approvalId?: string;
+  revisionForApprovalId?: string;
+  startedAt?: string;
+  updatedAt?: string;
 }
 
 export interface MessageUsage {
@@ -209,6 +224,8 @@ export interface ApprovalRequest {
   targetPath?: string;
   proposedContent?: string;
   previousContent?: string;
+  revisedFromApprovalId?: string;
+  revisionSubmitted?: boolean;
   status: 'pending' | 'approved' | 'rejected' | 'revision_requested';
   decisionNote?: string;
   createdAt: string;
@@ -270,6 +287,8 @@ export interface ManualRelayPrompt {
   id: string;
   roomId: string;
   queuedTurnId?: string;
+  revisionForApprovalId?: string;
+  requireApprovalAfter?: boolean;
   agentId: string;
   agentName: string;
   role: string;

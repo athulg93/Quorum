@@ -152,16 +152,51 @@ export default function App() {
     const roomId = activeRoom.id;
     let cancelled = false;
     let source: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let retryAttempt = 0;
+    let hasConnectedOnce = false;
 
-    void api
-      .createSseTicket(roomId)
-      .then(({ ticket }) => {
+    const scheduleReconnect = () => {
+      if (cancelled || reconnectTimer !== null) return;
+      const delayMs = Math.min(500 * 2 ** retryAttempt, 5000);
+      retryAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        void connectSse();
+      }, delayMs);
+    };
+
+    const connectSse = async () => {
+      if (cancelled) return;
+      try {
+        const { ticket } = await api.createSseTicket(roomId);
         if (cancelled) return;
-        source = new EventSource(
+
+        source?.close();
+        const es = new EventSource(
           `/api/v1/rooms/${encodeURIComponent(roomId)}/events?ticket=${encodeURIComponent(ticket)}`
         );
+        source = es;
 
-        source.onmessage = (event) => {
+        es.onopen = () => {
+          retryAttempt = 0;
+          if (hasConnectedOnce) {
+            void refreshState();
+            void refreshUsage(roomId);
+          }
+          hasConnectedOnce = true;
+        };
+
+        es.onerror = () => {
+          // Single-use SSE tickets cannot be reused by browser auto-reconnect; close & mint a fresh ticket
+          es.close();
+          if (source === es) {
+            source = null;
+          }
+          scheduleReconnect();
+        };
+
+        es.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data) as {
               type: string;
@@ -252,16 +287,21 @@ export default function App() {
             // Ignore malformed SSE chunks
           }
         };
-      })
-      .catch(() => {
-        // Ignore transient SSE ticket errors during reconnects
-      });
+      } catch {
+        scheduleReconnect();
+      }
+    };
+
+    void connectSse();
 
     return () => {
       cancelled = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
       source?.close();
     };
-  }, [activeRoom?.id, refreshState]);
+  }, [activeRoom?.id, refreshState, refreshUsage]);
 
   const handleUpdateRoomById = async (
     roomId: string,

@@ -12,11 +12,54 @@ import type {
   Room,
   WorkflowDefinition,
 } from '../src/shared/types.ts';
-import { ensureWorkspaceReady } from './workspace.ts';
+import { ensureWorkspaceReady, readWorkspaceFileIfExists } from './workspace.ts';
 import { readCodexLocalCatalog } from './adapters/modelCatalog.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), '.quorum-data');
-const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
+function getDataDir(): string {
+  return process.env.QUORUM_DATA_DIR
+    ? path.resolve(process.env.QUORUM_DATA_DIR)
+    : path.resolve(process.cwd(), '.quorum-data');
+}
+
+function getStorePath(): string {
+  return path.resolve(getDataDir(), 'store.json');
+}
+
+function getBackupStorePath(): string {
+  return path.resolve(getDataDir(), 'store.bak.json');
+}
+
+function getApprovalTxPath(): string {
+  return path.resolve(getDataDir(), 'approval-tx.json');
+}
+
+export interface ApprovalTransactionRecord {
+  approvalId: string;
+  roomId: string;
+  targetPath: string;
+  proposedContent: string;
+  previousContent?: string;
+  decision: 'approved';
+  decisionNote?: string;
+  resolvedAt: string;
+}
+
+export function writeApprovalTransaction(tx: ApprovalTransactionRecord): void {
+  const dataDir = getDataDir();
+  fs.mkdirSync(dataDir, { recursive: true });
+  const txPath = getApprovalTxPath();
+  const txTemp = `${txPath}.tmp`;
+  fs.writeFileSync(txTemp, JSON.stringify(tx, null, 2), 'utf-8');
+  fs.renameSync(txTemp, txPath);
+}
+
+export function clearApprovalTransaction(): void {
+  try {
+    fs.rmSync(getApprovalTxPath(), { force: true });
+  } catch {
+    // Ignore cleanup errors
+  }
+}
 
 export function createId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
@@ -1214,105 +1257,403 @@ export async function resolveIdempotencyKey(
 }
 
 let cachedStore: QuorumStoreState | null = null;
+let cachedStoreDir: string | null = null;
 
-export function loadStore(): QuorumStoreState {
-  if (cachedStore) return cachedStore;
-  ensureWorkspaceReady();
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+export function resetCachedStore(): void {
+  cachedStore = null;
+  cachedStoreDir = null;
+}
 
-  if (fs.existsSync(STORE_PATH)) {
-    try {
-      const raw = fs.readFileSync(STORE_PATH, 'utf-8');
-      const parsed = JSON.parse(raw) as QuorumStoreState;
-      // Refresh dynamic environment availability for Gemini adapter without overwriting user config
-      const freshDefaults = createDefaultAdapters();
-      const envKeyReady: Record<string, boolean> = {
-        gemini_sdk: Boolean(process.env.GEMINI_API_KEY?.trim()),
-        openai_api: Boolean(process.env.OPENAI_API_KEY?.trim()),
-        anthropic_api: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+function isValidStoreShape(value: unknown): value is QuorumStoreState {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<QuorumStoreState>;
+  return (
+    Array.isArray(candidate.adapters) &&
+    Array.isArray(candidate.rooms) &&
+    Array.isArray(candidate.approvals) &&
+    Array.isArray(candidate.auditEvents)
+  );
+}
+
+function hydrateLoadedStore(parsed: QuorumStoreState): {
+  state: QuorumStoreState;
+  recoveredDirtyRuns: boolean;
+  shouldClearApprovalTxAfterSave: boolean;
+} {
+  // Refresh dynamic environment availability without overwriting user config
+  const freshDefaults = createDefaultAdapters();
+  const envKeyReady: Record<string, boolean> = {
+    gemini_sdk: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    openai_api: Boolean(process.env.OPENAI_API_KEY?.trim()),
+    anthropic_api: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+  };
+  parsed.adapters = parsed.adapters.map((a) => {
+    const def = freshDefaults.find((d) => d.id === a.id);
+    const codexLocal = a.runtimeType === 'codex_acp' ? readCodexLocalCatalog() : null;
+    const mergedModels = Array.from(
+      new Set([
+        ...(codexLocal?.models ?? []),
+        ...(a.availableModels ?? []),
+        ...(def?.availableModels ?? []),
+      ])
+    );
+    const merged = {
+      ...def,
+      ...a,
+      availableModels: mergedModels,
+      supportedLevels: codexLocal?.supportedLevels ?? a.supportedLevels ?? def?.supportedLevels,
+      defaultLevel: a.defaultLevel ?? def?.defaultLevel,
+      loginCommand: a.loginCommand ?? def?.loginCommand,
+      officialDocsUrl: a.officialDocsUrl ?? def?.officialDocsUrl,
+      localBinaryName: a.localBinaryName ?? def?.localBinaryName,
+      envVarName: a.envVarName ?? def?.envVarName,
+    };
+    if (
+      merged.runtimeType === 'gemini_sdk' ||
+      merged.runtimeType === 'openai_api' ||
+      merged.runtimeType === 'anthropic_api'
+    ) {
+      const isSet = envKeyReady[merged.runtimeType];
+      const varName = merged.envVarName ?? 'API_KEY';
+      return {
+        ...merged,
+        name: def?.name ?? merged.name,
+        authMode: isSet ? 'server_env' : 'none',
+        connectedAccountLabel: isSet ? `Server ${varName}` : undefined,
+        status: isSet ? 'ready' : 'unconfigured',
+        statusDetail: isSet
+          ? `Connected via server ${varName} secret and ready to stream`
+          : `Configure ${varName} via Connect API (or local .env)`,
       };
-      parsed.adapters = parsed.adapters.map((a) => {
-        const def = freshDefaults.find((d) => d.id === a.id);
-        const codexLocal = a.runtimeType === 'codex_acp' ? readCodexLocalCatalog() : null;
-        const mergedModels = Array.from(
-          new Set([
-            ...(codexLocal?.models ?? []),
-            ...(a.availableModels ?? []),
-            ...(def?.availableModels ?? []),
-          ])
-        );
-        const merged = {
-          ...def,
-          ...a,
-          availableModels: mergedModels,
-          supportedLevels: codexLocal?.supportedLevels ?? a.supportedLevels ?? def?.supportedLevels,
-          defaultLevel: a.defaultLevel ?? def?.defaultLevel,
-          loginCommand: a.loginCommand ?? def?.loginCommand,
-          officialDocsUrl: a.officialDocsUrl ?? def?.officialDocsUrl,
-          localBinaryName: a.localBinaryName ?? def?.localBinaryName,
-          envVarName: a.envVarName ?? def?.envVarName,
-        };
-        if (
-          merged.runtimeType === 'gemini_sdk' ||
-          merged.runtimeType === 'openai_api' ||
-          merged.runtimeType === 'anthropic_api'
-        ) {
-          const isSet = envKeyReady[merged.runtimeType];
-          const varName = merged.envVarName ?? 'API_KEY';
-          return {
-            ...merged,
-            name: def?.name ?? merged.name,
-            authMode: isSet ? 'server_env' : 'none',
-            connectedAccountLabel: isSet ? `Server ${varName}` : undefined,
-            status: isSet ? 'ready' : 'unconfigured',
-            statusDetail: isSet
-              ? `Connected via server ${varName} secret and ready to stream`
-              : `Configure ${varName} via Connect API (or local .env)`,
-          };
-        }
-        return merged;
-      });
-      // Ensure any new default adapter exists
-      for (const def of freshDefaults) {
-        if (!parsed.adapters.some((a) => a.id === def.id)) {
-          parsed.adapters.push(def);
-        }
-      }
-      // Backward-compatible hydration for reusable Players roster (migrate legacy team -> tags)
-      const seededPlayers = createSeedPlayers(envKeyReady.gemini_sdk);
-      if (!Array.isArray(parsed.players) || parsed.players.length === 0) {
-        parsed.players = seededPlayers;
-      } else {
-        parsed.players = parsed.players.map((rawPlayer) => {
-          const legacy = rawPlayer as PlayerProfile & { team?: string };
-          const { team: legacyTeam, ...rest } = legacy;
-          if (Array.isArray(rest.tags)) return rest;
-          const seed = seededPlayers.find((s) => s.id === rest.id);
-          if (seed?.tags) return { ...rest, tags: seed.tags };
-          return {
-            ...rest,
-            tags: legacyTeam?.trim() ? [legacyTeam.trim().toLowerCase()] : [],
-          };
-        });
-      }
-      cachedStore = parsed;
-      return cachedStore;
-    } catch {
-      // Fall through to clean seed if corrupted
+    }
+    return merged;
+  });
+
+  // Ensure any new default adapter exists
+  for (const def of freshDefaults) {
+    if (!parsed.adapters.some((a) => a.id === def.id)) {
+      parsed.adapters.push(def);
     }
   }
 
-  cachedStore = createInitialStore();
+  // Backward-compatible hydration for reusable Players roster (migrate legacy team -> tags)
+  const seededPlayers = createSeedPlayers(envKeyReady.gemini_sdk);
+  if (!Array.isArray(parsed.players) || parsed.players.length === 0) {
+    parsed.players = seededPlayers;
+  } else {
+    parsed.players = parsed.players.map((rawPlayer) => {
+      const legacy = rawPlayer as PlayerProfile & { team?: string };
+      const { team: legacyTeam, ...rest } = legacy;
+      if (Array.isArray(rest.tags)) return rest;
+      const seed = seededPlayers.find((s) => s.id === rest.id);
+      if (seed?.tags) return { ...rest, tags: seed.tags };
+      return {
+        ...rest,
+        tags: legacyTeam?.trim() ? [legacyTeam.trim().toLowerCase()] : [],
+      };
+    });
+  }
+
+  // Crash recovery: any room left in 'running' or message in 'streaming' from a prior process is now interrupted
+  let recoveredDirtyRuns = false;
+  const recoveredAt = new Date().toISOString();
+  for (const room of parsed.rooms) {
+    let roomModified = false;
+    for (const turn of room.turnQueue) {
+      if (turn.status === 'running') {
+        turn.status = 'interrupted';
+        turn.updatedAt = recoveredAt;
+        roomModified = true;
+      }
+    }
+    for (const msg of room.messages) {
+      if (msg.status === 'streaming') {
+        msg.status = 'interrupted';
+        if (!msg.content.trim()) {
+          msg.content = '[Turn interrupted by server restart]';
+        }
+        roomModified = true;
+      }
+    }
+    if (room.runState === 'running') {
+      room.runState = 'interrupted';
+      room.pendingRelay = null;
+      roomModified = true;
+    }
+    if (roomModified) {
+      room.updatedAt = recoveredAt;
+      recoveredDirtyRuns = true;
+      appendAuditEvent(parsed, {
+        roomId: room.id,
+        protocol: 'QUORUM',
+        method: 'orchestrator.crash_recovery',
+        actor: 'Core Persistence',
+        summary: 'Recovered stale running/streaming state as interrupted on startup',
+        payload: { roomId: room.id },
+      });
+    }
+  }
+
+  // Forward-recover any pending approval workspace write transaction interrupted before store save.
+  // Never delete approval-tx.json until recovered state is durably persisted via saveStore().
+  let shouldClearApprovalTxAfterSave = false;
+  const txPath = getApprovalTxPath();
+  if (fs.existsSync(txPath)) {
+    try {
+      const tx = JSON.parse(fs.readFileSync(txPath, 'utf-8')) as ApprovalTransactionRecord;
+      const pendingApproval = parsed.approvals.find(
+        (a) => a.id === tx.approvalId && a.status === 'pending'
+      );
+      if (pendingApproval && tx.targetPath) {
+        const diskContent = readWorkspaceFileIfExists(tx.targetPath);
+        if (diskContent === tx.proposedContent) {
+          pendingApproval.status = 'approved';
+          pendingApproval.decisionNote = tx.decisionNote;
+          pendingApproval.resolvedAt = tx.resolvedAt;
+          const room = parsed.rooms.find((r) => r.id === pendingApproval.roomId);
+          const stillHasPending = parsed.approvals.some(
+            (a) => a.roomId === pendingApproval.roomId && a.status === 'pending'
+          );
+          if (room) {
+            room.turnQueue = room.turnQueue.filter((t) => t.approvalId !== pendingApproval.id);
+            room.messages.push({
+              id: createId('msg'),
+              roomId: room.id,
+              senderType: 'system',
+              senderId: 'approval_gate',
+              senderName: 'Approval Gate',
+              roundLabel: 'Approved',
+              content: `**Approved (Recovered):** ${pendingApproval.title}`,
+              createdAt: tx.resolvedAt,
+              status: 'complete',
+            });
+            if (stillHasPending) {
+              room.runState = 'awaiting_approval';
+            } else if (room.runState === 'awaiting_approval') {
+              room.runState = 'idle';
+            }
+            room.updatedAt = recoveredAt;
+          }
+          appendAuditEvent(parsed, {
+            roomId: pendingApproval.roomId,
+            protocol: 'QUORUM',
+            method: 'approval.tx_recovered',
+            actor: 'Core Persistence',
+            summary: `Completed forward recovery for approved edit to ${tx.targetPath}`,
+            payload: { approvalId: pendingApproval.id, targetPath: tx.targetPath },
+          });
+          recoveredDirtyRuns = true;
+          shouldClearApprovalTxAfterSave = true;
+        } else if (diskContent === tx.previousContent) {
+          // File was never changed or cleanly rolled back; safe to remove obsolete WAL record
+          shouldClearApprovalTxAfterSave = true;
+        }
+      } else {
+        // Approval was already resolved in store.json
+        shouldClearApprovalTxAfterSave = true;
+      }
+    } catch {
+      // Retain malformed tx file only? If unparseable JSON, leave or ignore without masking save failures
+    }
+  }
+
+  return { state: parsed, recoveredDirtyRuns, shouldClearApprovalTxAfterSave };
+}
+
+function preserveCorruptFile(filePath: string, prefix: string): string | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const corruptPath = path.resolve(path.dirname(filePath), `${prefix}.${stamp}.json`);
+    fs.copyFileSync(filePath, corruptPath);
+    return corruptPath;
+  } catch {
+    return null;
+  }
+}
+
+function tryRecoverStoreFromBackup(
+  dataDir: string,
+  backupPath: string,
+  reasonSummary: string,
+  corruptBackup: string | null
+): QuorumStoreState | null {
+  if (!fs.existsSync(backupPath)) return null;
+
+  let hydratedBackup: ReturnType<typeof hydrateLoadedStore>;
+  try {
+    const bakRaw = fs.readFileSync(backupPath, 'utf-8');
+    const bakParsed: unknown = JSON.parse(bakRaw);
+    if (!isValidStoreShape(bakParsed)) {
+      throw new Error('Backup store JSON missing required top-level arrays.');
+    }
+    hydratedBackup = hydrateLoadedStore(bakParsed);
+  } catch (bakErr) {
+    preserveCorruptFile(backupPath, 'store.bak.corrupt');
+    console.error(
+      `[Quorum] Backup store.bak.json is also unreadable: ${
+        bakErr instanceof Error ? bakErr.message : String(bakErr)
+      }`
+    );
+    return null;
+  }
+
+  const { state, shouldClearApprovalTxAfterSave } = hydratedBackup;
+  appendAuditEvent(state, {
+    protocol: 'QUORUM',
+    method: 'storage.recovered_from_backup',
+    actor: 'Core Persistence',
+    summary: reasonSummary,
+    payload: { corruptBackup },
+  });
+
+  // Restore store.json outside the backup-validation catch block so temporary write errors
+  // propagate cleanly without marking store.bak.json corrupt or initializing fresh seed data.
+  try {
+    saveStore(state);
+  } catch (saveErr) {
+    cachedStore = null;
+    cachedStoreDir = null;
+    throw saveErr;
+  }
+
+  if (shouldClearApprovalTxAfterSave) {
+    clearApprovalTransaction();
+  }
+  cachedStore = state;
+  cachedStoreDir = dataDir;
+  return cachedStore;
+}
+
+export function loadStore(): QuorumStoreState {
+  const dataDir = getDataDir();
+  const storePath = getStorePath();
+  const backupPath = getBackupStorePath();
+
+  if (cachedStore && cachedStoreDir === dataDir) {
+    return cachedStore;
+  }
+
+  ensureWorkspaceReady();
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  let corruptBackup: string | null = null;
+  let primaryFailedReason: string | null = null;
+
+  if (fs.existsSync(storePath)) {
+    let hydrated: ReturnType<typeof hydrateLoadedStore> | null = null;
+    try {
+      const raw = fs.readFileSync(storePath, 'utf-8');
+      const parsed: unknown = JSON.parse(raw);
+      if (!isValidStoreShape(parsed)) {
+        throw new Error('Store JSON missing required top-level arrays.');
+      }
+      hydrated = hydrateLoadedStore(parsed);
+    } catch (err) {
+      corruptBackup = preserveCorruptFile(storePath, 'store.corrupt');
+      primaryFailedReason = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[Quorum] Corrupted store detected at ${storePath}: ${primaryFailedReason}.${
+          corruptBackup ? ` Preserved at ${corruptBackup}.` : ''
+        }`
+      );
+    }
+
+    if (hydrated) {
+      const { state, recoveredDirtyRuns, shouldClearApprovalTxAfterSave } = hydrated;
+      if (recoveredDirtyRuns) {
+        try {
+          saveStore(state);
+        } catch (saveErr) {
+          // Do not clear approval-tx.json or treat save failure as store corruption
+          cachedStore = null;
+          cachedStoreDir = null;
+          throw saveErr;
+        }
+      }
+      if (shouldClearApprovalTxAfterSave) {
+        clearApprovalTransaction();
+      }
+      cachedStore = state;
+      cachedStoreDir = dataDir;
+      return cachedStore;
+    }
+  }
+
+  // Always check store.bak.json whether primary store.json was missing OR corrupted
+  const recoverySummary = primaryFailedReason
+    ? `Recovered store.bak.json after store.json corruption${
+        corruptBackup ? ` (corrupt file saved to ${path.basename(corruptBackup)})` : ''
+      }`
+    : 'Recovered store.bak.json because primary store.json was missing';
+
+  const recoveredFromBackup = tryRecoverStoreFromBackup(
+    dataDir,
+    backupPath,
+    recoverySummary,
+    corruptBackup
+  );
+  if (recoveredFromBackup) {
+    return recoveredFromBackup;
+  }
+
+  const fresh = createInitialStore();
+  if (primaryFailedReason || corruptBackup) {
+    appendAuditEvent(fresh, {
+      protocol: 'QUORUM',
+      method: 'storage.corrupt_preserved',
+      actor: 'Core Persistence',
+      summary: `Initialized clean store after unrecoverable corruption; corrupt data preserved at ${
+        corruptBackup ? path.basename(corruptBackup) : 'store.corrupt'
+      }`,
+      payload: { corruptBackup },
+    });
+  }
+  cachedStore = fresh;
+  cachedStoreDir = dataDir;
   saveStore(cachedStore);
   return cachedStore;
 }
 
 export function saveStore(state: QuorumStoreState): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tempPath = `${STORE_PATH}.tmp`;
+  const dataDir = getDataDir();
+  const storePath = getStorePath();
+  const backupPath = getBackupStorePath();
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  // Preserve previous valid store.json into rolling store.bak.json before overwriting
+  if (fs.existsSync(storePath)) {
+    try {
+      const existingRaw = fs.readFileSync(storePath, 'utf-8');
+      const existingParsed: unknown = JSON.parse(existingRaw);
+      if (isValidStoreShape(existingParsed)) {
+        const bakTemp = `${backupPath}.tmp`;
+        fs.writeFileSync(bakTemp, existingRaw, 'utf-8');
+        fs.renameSync(bakTemp, backupPath);
+      }
+    } catch {
+      // Never overwrite a good store.bak.json with corrupt store.json bytes
+    }
+  }
+
+  const tempPath = `${storePath}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tempPath, STORE_PATH);
+  fs.renameSync(tempPath, storePath);
   cachedStore = state;
+  cachedStoreDir = dataDir;
+}
+
+/**
+ * Authoritative transactional store mutation helper.
+ * Retrieves the latest store, applies mutator synchronously against an isolated clone,
+ * and persists atomically—preserving the prior consistent state on any error.
+ */
+export function updateStore<T>(mutator: (store: QuorumStoreState) => T): T {
+  const current = loadStore();
+  const draft = structuredClone(current);
+  const result = mutator(draft);
+  saveStore(draft);
+  return result;
 }
 
 export function appendAuditEvent(

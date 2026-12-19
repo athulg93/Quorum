@@ -17,9 +17,25 @@ export function planTurnsForPrompt(
   options: {
     mentionedAgentIds?: string[];
     customWorkflow?: WorkflowDefinition | null;
+    revisionForApprovalId?: string;
   } = {}
 ): QueuedTurn[] {
-  const { mentionedAgentIds = [], customWorkflow = null } = options;
+  const { mentionedAgentIds = [], customWorkflow = null, revisionForApprovalId } = options;
+
+  const finalizeTurns = (rawTurns: QueuedTurn[]): QueuedTurn[] => {
+    if (!revisionForApprovalId) return rawTurns;
+    // Revision workflows must never create conflicting intermediate approval gates;
+    // all requested revision turns execute cleanly before returning to the bound gate.
+    return rawTurns
+      .filter((t) => t.type !== 'approval_gate')
+      .map((t) => ({
+        ...t,
+        revisionForApprovalId,
+        requireApprovalAfter: undefined,
+        status: 'queued',
+      }));
+  };
+
   const agents = room.agents;
   if (agents.length === 0) return [];
 
@@ -30,7 +46,7 @@ export function planTurnsForPrompt(
   // Explicit @mentions always honor human conductor targeting first
   if (mentionedAgents.length > 0) {
     if (mentionedAgents.length > 1 && room.mode === 'parallel') {
-      return [
+      return finalizeTurns([
         {
           id: createId('qt'),
           type: 'agent',
@@ -38,15 +54,17 @@ export function planTurnsForPrompt(
           label: `Parallel · ${mentionedAgents.map((a) => a.name).join(', ')}`,
           directive: userPrompt,
         },
-      ];
+      ]);
     }
-    return mentionedAgents.map((agent) => ({
-      id: createId('qt'),
-      type: 'agent',
-      agentId: agent.id,
-      label: `Directed Turn · ${agent.name} (${agent.role})`,
-      directive: userPrompt,
-    }));
+    return finalizeTurns(
+      mentionedAgents.map((agent) => ({
+        id: createId('qt'),
+        type: 'agent',
+        agentId: agent.id,
+        label: `Directed Turn · ${agent.name} (${agent.role})`,
+        directive: userPrompt,
+      }))
+    );
   }
 
   switch (room.mode) {
@@ -55,7 +73,7 @@ export function planTurnsForPrompt(
       return [];
 
     case 'parallel':
-      return [
+      return finalizeTurns([
         {
           id: createId('qt'),
           type: 'agent',
@@ -63,31 +81,35 @@ export function planTurnsForPrompt(
           label: `Parallel Dispatch (${agents.length} agents)`,
           directive: `Respond independently from your assigned role to the conductor's prompt:\n${userPrompt}`,
         },
-      ];
+      ]);
 
     case 'sequential':
-      return agents.map((agent, idx) => ({
-        id: createId('qt'),
-        type: 'agent',
-        agentId: agent.id,
-        label: `Step ${idx + 1} · ${agent.name} (${agent.role})`,
-        directive:
-          idx === 0
-            ? userPrompt
-            : `Build on the previous turn(s) in sequence from your perspective as ${agent.role}. Original goal:\n${userPrompt}`,
-      }));
+      return finalizeTurns(
+        agents.map((agent, idx) => ({
+          id: createId('qt'),
+          type: 'agent',
+          agentId: agent.id,
+          label: `Step ${idx + 1} · ${agent.name} (${agent.role})`,
+          directive:
+            idx === 0
+              ? userPrompt
+              : `Build on the previous turn(s) in sequence from your perspective as ${agent.role}. Original goal:\n${userPrompt}`,
+        }))
+      );
 
     case 'roundtable':
-      return agents.map((agent, idx) => ({
-        id: createId('qt'),
-        type: 'agent',
-        agentId: agent.id,
-        label: `Roundtable ${idx + 1}/${agents.length} · ${agent.name}`,
-        directive:
-          idx === 0
-            ? `Open the roundtable discussion on:\n${userPrompt}`
-            : `React to the points raised so far in this roundtable, highlight agreements or blind spots, and contribute your ${agent.role} perspective on:\n${userPrompt}`,
-      }));
+      return finalizeTurns(
+        agents.map((agent, idx) => ({
+          id: createId('qt'),
+          type: 'agent',
+          agentId: agent.id,
+          label: `Roundtable ${idx + 1}/${agents.length} · ${agent.name}`,
+          directive:
+            idx === 0
+              ? `Open the roundtable discussion on:\n${userPrompt}`
+              : `React to the points raised so far in this roundtable, highlight agreements or blind spots, and contribute your ${agent.role} perspective on:\n${userPrompt}`,
+        }))
+      );
 
     case 'debate': {
       const proposer = agents[0];
@@ -133,7 +155,7 @@ export function planTurnsForPrompt(
           directive: `Evaluate the debate between ${proposer.name} and ${challenger.name}. Summarize trade-offs, open risks, and your recommendation.`,
         });
       }
-      return turns;
+      return finalizeTurns(turns);
     }
 
     case 'supervisor': {
@@ -168,7 +190,7 @@ export function planTurnsForPrompt(
           directive: `Review all specialist outputs above and produce a cohesive final recommendation, noting any unresolved issues for the human conductor.`,
         });
       }
-      return turns;
+      return finalizeTurns(turns);
     }
 
     case 'consensus': {
@@ -188,10 +210,24 @@ export function planTurnsForPrompt(
         label: `Consensus Summary · ${moderator.name}`,
         directive: `Synthesize all participant positions into: (1) Points of Consensus, (2) Remaining Disagreements, (3) Unresolved Questions, and (4) Recommended Decision.`,
       });
-      return turns;
+      return finalizeTurns(turns);
     }
 
     case 'human_in_the_loop': {
+      if (revisionForApprovalId) {
+        // Revision cycles in Human-in-the-Loop plan all participating seats cleanly without
+        // inserting intermediate approval gates; the existing pending gate handles final sign-off.
+        return finalizeTurns(
+          agents.map((agent, idx) => ({
+            id: createId('qt'),
+            type: 'agent',
+            agentId: agent.id,
+            label: `Revision ${idx + 1} · ${agent.name} (${agent.role})`,
+            directive: `Revise the proposal from your ${agent.role} seat addressing the conductor's feedback:\n${userPrompt}`,
+          }))
+        );
+      }
+
       const turns: QueuedTurn[] = [];
       agents.forEach((agent, idx) => {
         turns.push({
@@ -218,13 +254,15 @@ export function planTurnsForPrompt(
 
     case 'custom': {
       if (!customWorkflow || customWorkflow.steps.length === 0) {
-        return agents.map((agent, idx) => ({
-          id: createId('qt'),
-          type: 'agent',
-          agentId: agent.id,
-          label: `Step ${idx + 1} · ${agent.name}`,
-          directive: userPrompt,
-        }));
+        return finalizeTurns(
+          agents.map((agent, idx) => ({
+            id: createId('qt'),
+            type: 'agent',
+            agentId: agent.id,
+            label: `Step ${idx + 1} · ${agent.name}`,
+            directive: userPrompt,
+          }))
+        );
       }
 
       const turns: QueuedTurn[] = [];
@@ -262,7 +300,7 @@ export function planTurnsForPrompt(
           });
         }
       }
-      return turns;
+      return finalizeTurns(turns);
     }
   }
 }

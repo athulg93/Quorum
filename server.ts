@@ -24,11 +24,13 @@ import { resolveAdapter } from './server/adapters/registry.ts';
 import { detectOfficialRuntimeBinary } from './server/adapters/runtimeDetect.ts';
 import { QuorumDaemonSecurity } from './server/daemon.ts';
 import {
+  assertQueueExecutionAllowed,
   dispatchHumanPrompt,
   interruptRoomRun,
   promptSingleAgentNow,
   resolveApprovalRequest,
   runRoomQueue,
+  submitApprovalRevision,
   submitManualRelay,
   subscribeRoomEvents,
 } from './server/engine/orchestrator.ts';
@@ -38,6 +40,7 @@ import {
   loadStore,
   resetStoreToSeed,
   saveStore,
+  updateStore,
 } from './server/persistence.ts';
 import {
   getSecretsStatus,
@@ -50,6 +53,7 @@ import {
   getWorkspaceRootDisplay,
   listWorkspaceFiles,
   readWorkspaceFile,
+  readWorkspaceFileIfExists,
   tryReadWorkspaceFile,
   writeWorkspaceFile,
 } from './server/workspace.ts';
@@ -57,13 +61,15 @@ import {
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-async function startServer(): Promise<void> {
+export function createQuorumApp(): {
+  app: express.Express;
+  daemon: QuorumDaemonSecurity;
+} {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
   const daemon = new QuorumDaemonSecurity();
-  const HOST = daemon.getBindHost();
 
   // Ensure local store & workspace are initialized on startup
   loadStore();
@@ -474,21 +480,30 @@ async function startServer(): Promise<void> {
   app.post('/api/v1/rooms/:roomId/conduct/queue', async (req, res) => {
     try {
       const { action } = req.body as { action?: 'step' | 'run' | 'clear' };
-      const store = loadStore();
-      const room = store.rooms.find((r) => r.id === req.params.roomId);
+      const normalizedAction = action ?? 'run';
+      const room = updateStore((store) => {
+        const targetRoom = store.rooms.find((r) => r.id === req.params.roomId);
+        if (!targetRoom) return null;
+        assertQueueExecutionAllowed(store, targetRoom, normalizedAction);
+        if (normalizedAction === 'clear') {
+          targetRoom.turnQueue = [];
+          targetRoom.pendingRelay = null;
+          if (targetRoom.runState === 'awaiting_manual_relay') {
+            targetRoom.runState = 'idle';
+          }
+          targetRoom.updatedAt = new Date().toISOString();
+        }
+        return structuredClone(targetRoom);
+      });
       if (!room) {
         res.status(404).json({ error: 'Room not found.' });
         return;
       }
-      if (action === 'clear') {
-        room.turnQueue = [];
-        room.pendingRelay = null;
-        if (room.runState === 'awaiting_manual_relay') room.runState = 'idle';
-        saveStore(store);
-        res.json({ room });
-        return;
+      if (normalizedAction !== 'clear') {
+        void runRoomQueue(room.id, { singleStep: normalizedAction === 'step' }).catch(
+          () => undefined
+        );
       }
-      void runRoomQueue(room.id, { singleStep: action === 'step' });
       res.json({ room });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Queue action failed.';
@@ -552,6 +567,27 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/v1/approvals/:approvalId/revise', (req, res) => {
+    try {
+      const { proposedContent, targetPath, title, summary } = req.body as {
+        proposedContent?: string;
+        targetPath?: string;
+        title?: string;
+        summary?: string;
+      };
+      const result = submitApprovalRevision(req.params.approvalId, {
+        proposedContent,
+        targetPath,
+        title,
+        summary,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to submit approval revision.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
   // Propose applying an artifact to the sandboxed workspace (always gated by approval!)
   app.post('/api/v1/artifacts/:artifactId/propose-workspace', (req, res) => {
     try {
@@ -565,7 +601,7 @@ async function startServer(): Promise<void> {
         req.body.targetPath || artifact.targetWorkspacePath || `generated/${artifact.id}.md`
       ).trim();
 
-      const previousContent = tryReadWorkspaceFile(targetPath);
+      const previousContent = readWorkspaceFileIfExists(targetPath);
       const approval: ApprovalRequest = {
         id: createId('apr'),
         roomId: artifact.roomId,
@@ -682,79 +718,101 @@ async function startServer(): Promise<void> {
 
   // --- Provider Adapters ---
   app.patch('/api/v1/adapters/:adapterId', (req, res) => {
-    const store = loadStore();
-    const adapter = store.adapters.find((a) => a.id === req.params.adapterId);
-    if (!adapter) {
-      res.status(404).json({ error: 'Adapter not found.' });
-      return;
-    }
     const patch = req.body as {
       defaultModel?: string;
       cliCommand?: string;
       isEnabled?: boolean;
       availableModels?: string[];
     };
-    if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) {
-      adapter.defaultModel = patch.defaultModel.trim();
+    const adapter = updateStore((store) => {
+      const target = store.adapters.find((a) => a.id === req.params.adapterId);
+      if (!target) return null;
+      if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) {
+        target.defaultModel = patch.defaultModel.trim();
+      }
+      if (typeof patch.cliCommand === 'string') {
+        target.cliCommand = patch.cliCommand.trim();
+      }
+      if (typeof patch.isEnabled === 'boolean') {
+        target.isEnabled = patch.isEnabled;
+      }
+      if (Array.isArray(patch.availableModels)) {
+        target.availableModels = patch.availableModels.filter(
+          (m): m is string => typeof m === 'string' && m.trim().length > 0
+        );
+      }
+      return structuredClone(target);
+    });
+    if (!adapter) {
+      res.status(404).json({ error: 'Adapter not found.' });
+      return;
     }
-    if (typeof patch.cliCommand === 'string') {
-      adapter.cliCommand = patch.cliCommand.trim();
-    }
-    if (typeof patch.isEnabled === 'boolean') {
-      adapter.isEnabled = patch.isEnabled;
-    }
-    if (Array.isArray(patch.availableModels)) {
-      adapter.availableModels = patch.availableModels.filter(
-        (m): m is string => typeof m === 'string' && m.trim().length > 0
-      );
-    }
-    saveStore(store);
     res.json({ adapter });
   });
 
   app.post('/api/v1/adapters/:adapterId/health', async (req, res) => {
-    const store = loadStore();
-    const cfg = store.adapters.find((a) => a.id === req.params.adapterId);
-    if (!cfg) {
+    const adapterId = req.params.adapterId;
+    const snapshot = (() => {
+      const found = loadStore().adapters.find((a) => a.id === adapterId);
+      return found ? structuredClone(found) : null;
+    })();
+    if (!snapshot) {
       res.status(404).json({ error: 'Adapter not found.' });
       return;
     }
-    const runtime = resolveAdapter(cfg);
-    const result = await runtime.healthCheck(cfg);
-    cfg.status = result.status;
-    cfg.statusDetail = result.detail;
-    if (result.models && result.models.length > 0) {
-      cfg.availableModels = result.models;
-    }
-    if (cfg.status === 'ready') {
-      const discovered = await discoverModelsForAdapter(cfg);
-      if (discovered.models.length > 0) {
-        cfg.availableModels = discovered.models;
-      }
-      if (discovered.supportedLevels) {
-        cfg.supportedLevels = discovered.supportedLevels;
-      }
-    }
 
-    appendAuditEvent(store, {
-      protocol: 'ACP',
-      method: 'initialize',
-      actor: cfg.name,
-      summary: `Capability & health check: ${result.status} — ${result.detail}`,
-      payload: {
-        jsonrpc: '2.0',
+    const runtime = resolveAdapter(snapshot);
+    const result = await runtime.healthCheck(snapshot);
+    const discovered =
+      result.status === 'ready'
+        ? await discoverModelsForAdapter({ ...snapshot, status: result.status })
+        : null;
+
+    const adapter = updateStore((store) => {
+      const cfg = store.adapters.find((a) => a.id === adapterId);
+      if (!cfg) return null;
+      cfg.status = result.status;
+      cfg.statusDetail = result.detail;
+      if (result.models && result.models.length > 0) {
+        cfg.availableModels = result.models;
+      }
+      if (discovered) {
+        if (discovered.models.length > 0) {
+          cfg.availableModels = discovered.models;
+        }
+        if (discovered.supportedLevels) {
+          cfg.supportedLevels = discovered.supportedLevels;
+        }
+      }
+
+      appendAuditEvent(store, {
+        protocol: 'ACP',
         method: 'initialize',
-        result: { status: result.status, capabilities: cfg.capabilities },
-      },
+        actor: cfg.name,
+        summary: `Capability & health check: ${result.status} — ${result.detail}`,
+        payload: {
+          jsonrpc: '2.0',
+          method: 'initialize',
+          result: { status: result.status, capabilities: cfg.capabilities },
+        },
+      });
+      return structuredClone(cfg);
     });
-    saveStore(store);
-    res.json({ adapter: cfg, health: result });
+
+    if (!adapter) {
+      res.status(404).json({ error: 'Adapter not found.' });
+      return;
+    }
+    res.json({ adapter, health: result });
   });
 
   app.post('/api/v1/adapters/:adapterId/connect', async (req, res) => {
-    const store = loadStore();
-    const cfg = store.adapters.find((a) => a.id === req.params.adapterId);
-    if (!cfg) {
+    const adapterId = req.params.adapterId;
+    const snapshot = (() => {
+      const found = loadStore().adapters.find((a) => a.id === adapterId);
+      return found ? structuredClone(found) : null;
+    })();
+    if (!snapshot) {
       res.status(404).json({ error: 'Adapter not found.' });
       return;
     }
@@ -765,85 +823,112 @@ async function startServer(): Promise<void> {
     };
 
     const label = (accountLabel || '').trim();
-    const binaryCheck = detectOfficialRuntimeBinary(cfg.localBinaryName);
-    cfg.binaryDetected = binaryCheck.detected;
+    const binaryCheck = detectOfficialRuntimeBinary(snapshot.localBinaryName);
+    snapshot.binaryDetected = binaryCheck.detected;
 
     let authStatus: { checked: boolean; authenticated: boolean; detail?: string } | undefined;
 
     if (
-      cfg.runtimeType === 'gemini_sdk' ||
-      cfg.runtimeType === 'openai_api' ||
-      cfg.runtimeType === 'anthropic_api'
+      snapshot.runtimeType === 'gemini_sdk' ||
+      snapshot.runtimeType === 'openai_api' ||
+      snapshot.runtimeType === 'anthropic_api'
     ) {
-      syncAdapterConfigWithEnv(cfg, label || undefined);
-    } else if (cfg.runtimeType === 'manual_relay') {
-      cfg.authMode = 'none';
-      cfg.status = 'ready';
-      cfg.connectedAccountLabel = label || 'Neutral Human Conductor';
-      cfg.connectedAt = new Date().toISOString();
-      cfg.statusDetail = 'Always ready offline with zero external sign-in.';
+      syncAdapterConfigWithEnv(snapshot, label || undefined);
+    } else if (snapshot.runtimeType === 'manual_relay') {
+      snapshot.authMode = 'none';
+      snapshot.status = 'ready';
+      snapshot.connectedAccountLabel = label || 'Neutral Human Conductor';
+      snapshot.connectedAt = new Date().toISOString();
+      snapshot.statusDetail = 'Always ready offline with zero external sign-in.';
     } else if (mode === 'native_runtime') {
       if (binaryCheck.detected && binaryCheck.resolvedPath) {
-        authStatus = await checkNativeCliAuthStatus(cfg.runtimeType, binaryCheck.resolvedPath);
+        authStatus = await checkNativeCliAuthStatus(snapshot.runtimeType, binaryCheck.resolvedPath);
         if (authStatus.checked && !authStatus.authenticated) {
-          cfg.authMode = 'none';
-          cfg.status = 'unconfigured';
-          cfg.connectedAccountLabel = undefined;
-          cfg.connectedAt = undefined;
-          cfg.statusDetail = `Binary detected at ${binaryCheck.resolvedPath}, but not signed in yet. Run \`${cfg.loginCommand ?? 'login'}\` (or click Launch Terminal Sign-In), then click Detect & Connect again.`;
+          snapshot.authMode = 'none';
+          snapshot.status = 'unconfigured';
+          snapshot.connectedAccountLabel = undefined;
+          snapshot.connectedAt = undefined;
+          snapshot.statusDetail = `Binary detected at ${binaryCheck.resolvedPath}, but not signed in yet. Run \`${snapshot.loginCommand ?? 'login'}\` (or click Launch Terminal Sign-In), then click Detect & Connect again.`;
         } else {
-          cfg.authMode = 'native_runtime';
-          cfg.status = 'ready';
-          cfg.connectedAccountLabel =
+          snapshot.authMode = 'native_runtime';
+          snapshot.status = 'ready';
+          snapshot.connectedAccountLabel =
             label ||
-            (authStatus.detail ? `${cfg.officialRuntime} · ${authStatus.detail}` : `${cfg.officialRuntime} (Local Session)`);
-          cfg.connectedAt = new Date().toISOString();
-          cfg.statusDetail = `Official binary detected at ${binaryCheck.resolvedPath}${
+            (authStatus.detail ? `${snapshot.officialRuntime} · ${authStatus.detail}` : `${snapshot.officialRuntime} (Local Session)`);
+          snapshot.connectedAt = new Date().toISOString();
+          snapshot.statusDetail = `Official binary detected at ${binaryCheck.resolvedPath}${
             authStatus.detail ? ` (${authStatus.detail})` : ''
-          }. Ready to delegate turns via ${cfg.protocol}.`;
+          }. Ready to delegate turns via ${snapshot.protocol}.`;
         }
       } else {
-        cfg.authMode = 'relay_session';
-        cfg.status = 'relay_ready';
-        cfg.connectedAccountLabel = label || `${cfg.name} (Relay Session)`;
-        cfg.connectedAt = new Date().toISOString();
-        cfg.statusDetail = `Local "${cfg.localBinaryName}" CLI not found on this host PATH. Connected in compliant Manual Relay mode so you can run turns in your own ${cfg.name} session.`;
+        snapshot.authMode = 'relay_session';
+        snapshot.status = 'relay_ready';
+        snapshot.connectedAccountLabel = label || `${snapshot.name} (Relay Session)`;
+        snapshot.connectedAt = new Date().toISOString();
+        snapshot.statusDetail = `Local "${snapshot.localBinaryName}" CLI not found on this host PATH. Connected in compliant Manual Relay mode so you can run turns in your own ${snapshot.name} session.`;
       }
     } else {
-      cfg.authMode = 'relay_session';
-      cfg.status = 'relay_ready';
-      cfg.connectedAccountLabel = label || `${cfg.name} (My Account Relay)`;
-      cfg.connectedAt = new Date().toISOString();
-      cfg.statusDetail = `Connected via compliant Manual Relay session (${cfg.connectedAccountLabel}). Context packets format automatically for ${cfg.name}.`;
+      snapshot.authMode = 'relay_session';
+      snapshot.status = 'relay_ready';
+      snapshot.connectedAccountLabel = label || `${snapshot.name} (My Account Relay)`;
+      snapshot.connectedAt = new Date().toISOString();
+      snapshot.statusDetail = `Connected via compliant Manual Relay session (${snapshot.connectedAccountLabel}). Context packets format automatically for ${snapshot.name}.`;
     }
 
-    if (cfg.status === 'ready') {
-      const discovered = await discoverModelsForAdapter(cfg);
-      if (discovered.models.length > 0) {
-        cfg.availableModels = discovered.models;
-      }
-      if (discovered.supportedLevels) {
-        cfg.supportedLevels = discovered.supportedLevels;
-      }
-    }
+    const discovered =
+      snapshot.status === 'ready' ? await discoverModelsForAdapter(snapshot) : null;
 
-    appendAuditEvent(store, {
-      protocol: 'ACP',
-      method: 'initialize',
-      actor: cfg.name,
-      summary: `Connected vendor session (${cfg.authMode}) — ${cfg.connectedAccountLabel ?? cfg.name}`,
-      payload: {
-        jsonrpc: '2.0',
+    const adapter = updateStore((store) => {
+      const cfg = store.adapters.find((a) => a.id === adapterId);
+      if (!cfg) return null;
+
+      cfg.binaryDetected = snapshot.binaryDetected;
+      if (
+        cfg.runtimeType === 'gemini_sdk' ||
+        cfg.runtimeType === 'openai_api' ||
+        cfg.runtimeType === 'anthropic_api'
+      ) {
+        syncAdapterConfigWithEnv(cfg, label || undefined);
+      } else {
+        cfg.authMode = snapshot.authMode;
+        cfg.status = snapshot.status;
+        cfg.connectedAccountLabel = snapshot.connectedAccountLabel;
+        cfg.connectedAt = snapshot.connectedAt;
+        cfg.statusDetail = snapshot.statusDetail;
+      }
+
+      if (discovered) {
+        if (discovered.models.length > 0) {
+          cfg.availableModels = discovered.models;
+        }
+        if (discovered.supportedLevels) {
+          cfg.supportedLevels = discovered.supportedLevels;
+        }
+      }
+
+      appendAuditEvent(store, {
+        protocol: 'ACP',
         method: 'initialize',
-        params: {
-          adapterId: cfg.id,
-          authMode: cfg.authMode,
-          localBinaryDetected: binaryCheck.detected,
+        actor: cfg.name,
+        summary: `Connected vendor session (${cfg.authMode}) — ${cfg.connectedAccountLabel ?? cfg.name}`,
+        payload: {
+          jsonrpc: '2.0',
+          method: 'initialize',
+          params: {
+            adapterId: cfg.id,
+            authMode: cfg.authMode,
+            localBinaryDetected: binaryCheck.detected,
+          },
         },
-      },
+      });
+      return structuredClone(cfg);
     });
-    saveStore(store);
-    res.json({ adapter: cfg, binaryCheck, authStatus });
+
+    if (!adapter) {
+      res.status(404).json({ error: 'Adapter not found.' });
+      return;
+    }
+    res.json({ adapter, binaryCheck, authStatus });
   });
 
   app.post('/api/v1/adapters/:adapterId/login', (req, res) => {
@@ -876,25 +961,37 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/v1/adapters/:adapterId/models/refresh', async (req, res) => {
-    const store = loadStore();
-    const cfg = store.adapters.find((a) => a.id === req.params.adapterId);
-    if (!cfg) {
+    const adapterId = req.params.adapterId;
+    const snapshot = (() => {
+      const found = loadStore().adapters.find((a) => a.id === adapterId);
+      return found ? structuredClone(found) : null;
+    })();
+    if (!snapshot) {
       res.status(404).json({ error: 'Adapter not found.' });
       return;
     }
 
-    const discovered = await discoverModelsForAdapter(cfg);
-    if (discovered.models.length > 0) {
-      cfg.availableModels = discovered.models;
-      if (!cfg.availableModels.includes(cfg.defaultModel)) {
-        cfg.defaultModel = discovered.defaultModel || discovered.models[0];
+    const discovered = await discoverModelsForAdapter(snapshot);
+    const adapter = updateStore((store) => {
+      const cfg = store.adapters.find((a) => a.id === adapterId);
+      if (!cfg) return null;
+      if (discovered.models.length > 0) {
+        cfg.availableModels = discovered.models;
+        if (!cfg.availableModels.includes(cfg.defaultModel)) {
+          cfg.defaultModel = discovered.defaultModel || discovered.models[0];
+        }
       }
+      if (discovered.supportedLevels) {
+        cfg.supportedLevels = discovered.supportedLevels;
+      }
+      return structuredClone(cfg);
+    });
+
+    if (!adapter) {
+      res.status(404).json({ error: 'Adapter not found.' });
+      return;
     }
-    if (discovered.supportedLevels) {
-      cfg.supportedLevels = discovered.supportedLevels;
-    }
-    saveStore(store);
-    res.json({ adapter: cfg, discovered });
+    res.json({ adapter, discovered });
   });
 
   // --- Token Counter & Provider Quota Usage ---
@@ -1088,6 +1185,13 @@ async function startServer(): Promise<void> {
     res.json({ roomId: room.id, roomTitle: room.title, agentCards: cards });
   });
 
+  return { app, daemon };
+}
+
+async function startServer(): Promise<void> {
+  const { app, daemon } = createQuorumApp();
+  const HOST = daemon.getBindHost();
+
   // --- Vite Dev Middleware / Production Static Serving ---
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -1125,4 +1229,6 @@ async function startServer(): Promise<void> {
   });
 }
 
-void startServer();
+if (!process.env.QUORUM_SKIP_AUTOSTART) {
+  void startServer();
+}

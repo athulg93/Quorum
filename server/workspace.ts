@@ -1,9 +1,17 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { WorkspaceFileDetail, WorkspaceFileEntry } from '../src/shared/types.ts';
 
-const DATA_ROOT = path.resolve(process.cwd(), '.quorum-data');
-const WORKSPACE_ROOT = path.resolve(DATA_ROOT, 'workspace');
+function getDataRoot(): string {
+  return process.env.QUORUM_DATA_DIR
+    ? path.resolve(process.env.QUORUM_DATA_DIR)
+    : path.resolve(process.cwd(), '.quorum-data');
+}
+
+export function getWorkspaceRoot(): string {
+  return path.resolve(getDataRoot(), 'workspace');
+}
 
 const SEED_FILES: Record<string, string> = {
   'README.md': `# Quorum Local Sandbox Workspace
@@ -99,9 +107,23 @@ export function inferLanguage(filePath: string): string {
   }
 }
 
+function normalizeForComparison(targetPath: string): string {
+  const normalized = path.resolve(targetPath);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isWithinDirectory(candidatePath: string, rootDir: string, allowEqual = false): boolean {
+  const cand = normalizeForComparison(candidatePath);
+  const root = normalizeForComparison(rootDir);
+  if (allowEqual && cand === root) return true;
+  const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  return cand.startsWith(rootPrefix);
+}
+
 export function ensureWorkspaceReady(): void {
-  fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
-  const existing = fs.readdirSync(WORKSPACE_ROOT);
+  const workspaceRoot = getWorkspaceRoot();
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const existing = fs.readdirSync(workspaceRoot);
   if (existing.length === 0) {
     for (const [relPath, content] of Object.entries(SEED_FILES)) {
       const target = resolveSafeWorkspacePath(relPath);
@@ -111,30 +133,104 @@ export function ensureWorkspaceReady(): void {
   }
 }
 
+export interface WorkspaceFsOps {
+  mkdirSync: typeof fs.mkdirSync;
+  lstatSync: typeof fs.lstatSync;
+  realpathSync: typeof fs.realpathSync;
+}
+
+const DEFAULT_WORKSPACE_FS_OPS: WorkspaceFsOps = {
+  mkdirSync: fs.mkdirSync,
+  lstatSync: fs.lstatSync,
+  realpathSync: fs.realpathSync,
+};
+
 /**
- * Strictly confines all relative paths inside WORKSPACE_ROOT.
- * Blocks absolute paths, null bytes, and directory traversal segments.
+ * Strictly confines all relative paths inside workspaceRoot, including filesystem links.
+ * Blocks absolute paths, drive letters, UNC paths, traversal segments, and symbolic links or
+ * Windows junctions that point outside the real workspace root.
  */
-export function resolveSafeWorkspacePath(relativePath: string): string {
+export function resolveSafeWorkspacePath(
+  relativePath: string,
+  fsOps: WorkspaceFsOps = DEFAULT_WORKSPACE_FS_OPS
+): string {
   if (!relativePath || typeof relativePath !== 'string') {
     throw new Error('Workspace path must be a non-empty string.');
   }
   if (relativePath.includes('\0')) {
     throw new Error('Invalid characters in workspace path.');
   }
+  if (
+    path.isAbsolute(relativePath) ||
+    /^[a-zA-Z]:/.test(relativePath) ||
+    relativePath.startsWith('\\\\')
+  ) {
+    throw new Error('Access denied: absolute paths are not allowed in workspace.');
+  }
   const cleaned = relativePath.replace(/^\/+/, '').replace(/\\/g, '/');
   if (!cleaned || cleaned === '.' || cleaned === '..') {
     throw new Error('Invalid workspace file path.');
   }
-  const resolved = path.resolve(WORKSPACE_ROOT, cleaned);
-  if (!resolved.startsWith(WORKSPACE_ROOT + path.sep)) {
+
+  const workspaceRoot = getWorkspaceRoot();
+  fsOps.mkdirSync(workspaceRoot, { recursive: true });
+  const realWorkspaceRoot = fsOps.realpathSync(workspaceRoot);
+
+  const resolved = path.resolve(workspaceRoot, cleaned);
+  if (!isWithinDirectory(resolved, workspaceRoot)) {
     throw new Error('Access denied: path escapes the sandboxed workspace directory.');
   }
+
+  // Inspect every existing prefix segment from workspaceRoot downward to catch
+  // symlinks and Windows junctions anywhere along the path before any I/O occurs.
+  const relSegments = path.relative(workspaceRoot, resolved).split(path.sep).filter(Boolean);
+  let cursor = workspaceRoot;
+  let deepestReal = realWorkspaceRoot;
+
+  for (const segment of relSegments) {
+    cursor = path.join(cursor, segment);
+    let stat: fs.Stats;
+    try {
+      stat = fsOps.lstatSync(cursor);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+
+    let resolvedSegmentReal: string;
+    try {
+      resolvedSegmentReal = fsOps.realpathSync(cursor);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' && stat.isSymbolicLink()) {
+        throw new Error('Access denied: dangling symbolic link escapes or is invalid inside workspace.');
+      }
+      if (code === 'ENOENT') {
+        throw new Error('Access denied: unresolvable filesystem link inside workspace.');
+      }
+      throw err;
+    }
+
+    if (!isWithinDirectory(resolvedSegmentReal, realWorkspaceRoot)) {
+      throw new Error('Access denied: filesystem link escapes the sandboxed workspace directory.');
+    }
+    deepestReal = resolvedSegmentReal;
+  }
+
+  if (!isWithinDirectory(deepestReal, realWorkspaceRoot, true)) {
+    throw new Error('Access denied: resolved filesystem path escapes workspace boundary.');
+  }
+
   return resolved;
 }
 
 export function listWorkspaceFiles(): WorkspaceFileEntry[] {
   ensureWorkspaceReady();
+  const workspaceRoot = getWorkspaceRoot();
+  const realWorkspaceRoot = fs.realpathSync(workspaceRoot);
   const entries: WorkspaceFileEntry[] = [];
 
   function walk(dir: string): void {
@@ -142,11 +238,21 @@ export function listWorkspaceFiles(): WorkspaceFileEntry[] {
     for (const item of items) {
       if (item.name.startsWith('.')) continue;
       const fullPath = path.join(dir, item.name);
+      if (item.isSymbolicLink()) {
+        try {
+          const realTarget = fs.realpathSync(fullPath);
+          if (!isWithinDirectory(realTarget, realWorkspaceRoot)) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
       if (item.isDirectory()) {
         walk(fullPath);
       } else if (item.isFile()) {
         const stat = fs.statSync(fullPath);
-        const rel = path.relative(WORKSPACE_ROOT, fullPath).split(path.sep).join('/');
+        const rel = path.relative(workspaceRoot, fullPath).split(path.sep).join('/');
         entries.push({
           path: rel,
           name: item.name,
@@ -158,18 +264,19 @@ export function listWorkspaceFiles(): WorkspaceFileEntry[] {
     }
   }
 
-  walk(WORKSPACE_ROOT);
+  walk(workspaceRoot);
   return entries.sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export function readWorkspaceFile(relativePath: string): WorkspaceFileDetail {
   ensureWorkspaceReady();
+  const workspaceRoot = getWorkspaceRoot();
   const resolved = resolveSafeWorkspacePath(relativePath);
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
     throw new Error(`Workspace file not found: ${relativePath}`);
   }
   const stat = fs.statSync(resolved);
-  const rel = path.relative(WORKSPACE_ROOT, resolved).split(path.sep).join('/');
+  const rel = path.relative(workspaceRoot, resolved).split(path.sep).join('/');
   return {
     path: rel,
     name: path.basename(resolved),
@@ -180,22 +287,61 @@ export function readWorkspaceFile(relativePath: string): WorkspaceFileDetail {
   };
 }
 
+export function readWorkspaceFileIfExists(relativePath: string): string | undefined {
+  ensureWorkspaceReady();
+  const resolved = resolveSafeWorkspacePath(relativePath);
+  if (!fs.existsSync(resolved)) {
+    return undefined;
+  }
+  return readWorkspaceFile(relativePath).content;
+}
+
 export function tryReadWorkspaceFile(relativePath: string): string | undefined {
   try {
-    return readWorkspaceFile(relativePath).content;
+    return readWorkspaceFileIfExists(relativePath);
   } catch {
     return undefined;
   }
 }
 
-export function writeWorkspaceFile(relativePath: string, content: string): WorkspaceFileDetail {
+export interface WorkspaceWriteFsOps {
+  mkdirSync: typeof fs.mkdirSync;
+  writeFileSync: typeof fs.writeFileSync;
+  renameSync: typeof fs.renameSync;
+  rmSync: typeof fs.rmSync;
+}
+
+const DEFAULT_WORKSPACE_WRITE_FS_OPS: WorkspaceWriteFsOps = {
+  mkdirSync: fs.mkdirSync,
+  writeFileSync: fs.writeFileSync,
+  renameSync: fs.renameSync,
+  rmSync: fs.rmSync,
+};
+
+export function writeWorkspaceFile(
+  relativePath: string,
+  content: string,
+  writeFsOps: WorkspaceWriteFsOps = DEFAULT_WORKSPACE_WRITE_FS_OPS
+): WorkspaceFileDetail {
   ensureWorkspaceReady();
   if (typeof content !== 'string') {
     throw new Error('File content must be a string.');
   }
   const resolved = resolveSafeWorkspacePath(relativePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, content, 'utf-8');
+  const targetDir = path.dirname(resolved);
+  writeFsOps.mkdirSync(targetDir, { recursive: true });
+  const tempPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    writeFsOps.writeFileSync(tempPath, content, 'utf-8');
+    writeFsOps.renameSync(tempPath, resolved);
+  } catch (err) {
+    try {
+      writeFsOps.rmSync(tempPath, { force: true });
+    } catch {
+      // Ignore cleanup failure for staging temp file
+    }
+    throw err;
+  }
   return readWorkspaceFile(relativePath);
 }
 
@@ -208,5 +354,7 @@ export function deleteWorkspaceFile(relativePath: string): void {
 }
 
 export function getWorkspaceRootDisplay(): string {
-  return '.quorum-data/workspace';
+  return process.env.QUORUM_DATA_DIR
+    ? path.join(path.resolve(process.env.QUORUM_DATA_DIR), 'workspace')
+    : '.quorum-data/workspace';
 }

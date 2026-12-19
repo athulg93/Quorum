@@ -14,6 +14,7 @@ import {
   buildTurnPrompt,
 } from './promptBuilder.ts';
 import { detectOfficialRuntimeBinary } from './runtimeDetect.ts';
+import { ensureWorkspaceReady, getWorkspaceRoot } from '../workspace.ts';
 import type {
   AdapterHealthResult,
   AdapterStreamCallbacks,
@@ -22,7 +23,10 @@ import type {
   ProviderAdapter,
 } from './types.ts';
 
-const WORKSPACE_CWD = path.resolve(process.cwd(), '.quorum-data', 'workspace');
+export function resolveNativeWorkspaceCwd(): string {
+  ensureWorkspaceReady();
+  return getWorkspaceRoot();
+}
 
 function spawnResolvedBinary(
   resolvedPath: string,
@@ -74,7 +78,7 @@ function runNdjsonCli(
       return;
     }
 
-    const child = spawnResolvedBinary(resolvedPath, args, WORKSPACE_CWD);
+    const child = spawnResolvedBinary(resolvedPath, args, resolveNativeWorkspaceCwd());
     let stdoutBuf = '';
     let stderrBuf = '';
     let settled = false;
@@ -151,6 +155,25 @@ function runNdjsonCli(
   });
 }
 
+export function buildClaudeCodeArgs(mappedModel?: string, effort?: string): string[] {
+  const args = [
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--tools',
+    '',
+  ];
+  if (mappedModel) {
+    args.push('--model', mappedModel);
+  }
+  if (effort) {
+    args.push('--effort', effort);
+  }
+  return args;
+}
+
 async function runClaudeCodeNative(
   resolvedPath: string,
   input: AdapterTaskInput,
@@ -179,13 +202,7 @@ async function runClaudeCodeNative(
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
 
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
-  if (mappedModel) {
-    args.push('--model', mappedModel);
-  }
-  if (effort) {
-    args.push('--effort', effort);
-  }
+  const args = buildClaudeCodeArgs(mappedModel, effort);
 
   return runNdjsonCli(
     resolvedPath,
@@ -251,6 +268,25 @@ async function runClaudeCodeNative(
   );
 }
 
+export function buildCodexExecArgs(
+  modelRaw: string | undefined,
+  level: AgentInstance['reasoningLevel']
+): string[] {
+  // Always confine native Codex turns to read-only sandbox so all workspace writes
+  // flow exclusively through Quorum's extracted artifacts and human approval gates.
+  const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only'];
+  const model = modelRaw?.trim();
+  if (model && model !== 'codex-default') {
+    args.push('--model', model);
+  }
+  if (level && level !== 'auto') {
+    const mappedLevel = level === 'minimal' ? 'low' : level;
+    args.push('-c', `model_reasoning_effort=${mappedLevel}`);
+  }
+  args.push('-');
+  return args;
+}
+
 async function runCodexNative(
   resolvedPath: string,
   input: AdapterTaskInput,
@@ -265,19 +301,7 @@ async function runCodexNative(
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
 
-  const args = ['exec', '--json', '--skip-git-repo-check'];
-  if (!input.agent.permissions.canProposeEdits) {
-    args.push('--sandbox', 'read-only');
-  }
-  const model = input.agent.model?.trim();
-  if (model && model !== 'codex-default') {
-    args.push('--model', model);
-  }
-  if (level && level !== 'auto') {
-    const mappedLevel = level === 'minimal' ? 'low' : level;
-    args.push('-c', `model_reasoning_effort=${mappedLevel}`);
-  }
-  args.push('-');
+  const args = buildCodexExecArgs(input.agent.model, level);
 
   return runNdjsonCli(
     resolvedPath,
@@ -330,14 +354,16 @@ async function runCodexNative(
   );
 }
 
-function resolveAntigravityPrintArgs(
+export function resolveAntigravityPrintArgs(
   modelRaw: string | undefined,
   level: AgentInstance['reasoningLevel'],
   promptText: string
 ): string[] {
   const model = (modelRaw || '').trim();
   const effortSuffixRegex = /-(minimal|low|medium|high|xhigh|max)$/i;
-  const args = ['--output-format', 'stream-json'];
+  // Always run in read-only plan + sandbox mode so Antigravity proposes changes
+  // through Quorum's approval gates rather than mutating files or running commands directly.
+  const args = ['--output-format', 'stream-json', '--mode', 'plan', '--sandbox'];
 
   const normalizedEffort =
     level && level !== 'auto'
@@ -469,7 +495,8 @@ async function runAntigravityAcpNative(
       return;
     }
 
-    const child = spawnResolvedBinary(resolvedPath, ['acp'], WORKSPACE_CWD);
+    const nativeWorkspaceCwd = resolveNativeWorkspaceCwd();
+    const child = spawnResolvedBinary(resolvedPath, ['acp', '--sandbox'], nativeWorkspaceCwd);
     let stdoutBuf = '';
     let stderrBuf = '';
     let fullText = '';
@@ -550,7 +577,7 @@ async function runAntigravityAcpNative(
               jsonrpc: '2.0',
               id: 2,
               method: 'session/new',
-              params: { cwd: WORKSPACE_CWD, mcpServers: [] },
+              params: { cwd: nativeWorkspaceCwd, mcpServers: [] },
             });
           } else if (msg.id === 2 && msg.result?.sessionId) {
             acpSessionId = msg.result.sessionId;
@@ -562,6 +589,13 @@ async function runAntigravityAcpNative(
                 sessionId: acpSessionId,
                 prompt: [{ type: 'text', text: buildCombinedCliPrompt(input) }],
               },
+            });
+          } else if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+            // Deny direct filesystem/shell mutations from ACP; edits must go through Quorum approval gates
+            sendRpc({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { outcome: { outcome: 'cancelled' } },
             });
           } else if (msg.method === 'session/update' && msg.params?.update) {
             const u = msg.params.update;
@@ -734,7 +768,7 @@ export function checkNativeCliAuthStatus(
   const args = runtimeType === 'claude_code_headless' ? ['auth', 'status'] : ['login', 'status'];
 
   return new Promise((resolve) => {
-    const child = spawnResolvedBinary(resolvedPath, args, WORKSPACE_CWD);
+    const child = spawnResolvedBinary(resolvedPath, args, resolveNativeWorkspaceCwd());
     let output = '';
     const timer = setTimeout(() => {
       try {

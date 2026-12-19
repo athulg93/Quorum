@@ -95,7 +95,7 @@ function startStdioLineLoop(onMessage: (req: JsonRpcRequest) => Promise<void>): 
   });
 }
 
-const MCP_TOOLS = [
+export const MCP_TOOLS = [
   {
     name: 'quorum_list_players',
     description: 'List or search registered AI player personas in the running Quorum daemon.',
@@ -145,20 +145,6 @@ const MCP_TOOLS = [
         continueQueue: { type: 'boolean' },
       },
       required: ['roomId', 'content'],
-    },
-  },
-  {
-    name: 'quorum_resolve_approval',
-    description: 'Approve, reject, or request revision on a pending Quorum approval gate.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        approvalId: { type: 'string' },
-        decision: { type: 'string', enum: ['approved', 'rejected', 'revision_requested'] },
-        decisionNote: { type: 'string' },
-        resumeQueue: { type: 'boolean' },
-      },
-      required: ['approvalId', 'decision'],
     },
   },
   {
@@ -313,25 +299,6 @@ export function runMcpStdioBridge(
             okText(res.data);
             return;
           }
-          case 'quorum_resolve_approval': {
-            const approvalId = String(args.approvalId || '');
-            const res = await daemonRequest<{ approval: ApprovalRequest }>(
-              manifest,
-              'POST',
-              `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`,
-              {
-                decision: args.decision,
-                decisionNote: args.decisionNote,
-                resumeQueue: Boolean(args.resumeQueue),
-              }
-            );
-            if (res.status >= 400) {
-              errText(JSON.stringify(res.data));
-              return;
-            }
-            okText(res.data);
-            return;
-          }
           case 'quorum_list_workspace_files': {
             const res = await daemonRequest<{ workspaceRoot: string; files: WorkspaceFileEntry[] }>(
               manifest,
@@ -373,7 +340,10 @@ function subscribeRoomSse(
   manifest: DaemonManifest,
   roomId: string,
   onEvent: (event: Record<string, unknown>) => void,
-  onEnd: () => void
+  onStreamEnd: (err?: Error) => void,
+  onConnected?: () => void,
+  onConnectError?: (err: Error) => void,
+  connectTimeoutMs = 5000
 ): () => void {
   const apiPath = `/api/v1/rooms/${encodeURIComponent(roomId)}/events`;
   const headers = {
@@ -396,7 +366,38 @@ function subscribeRoomSse(
   }
 
   let closed = false;
+  let connectedSettled = false;
+
+  const failConnect = (err: Error) => {
+    if (connectedSettled) return;
+    connectedSettled = true;
+    clearTimeout(connectTimer);
+    onConnectError?.(err);
+  };
+
+  const connectTimer = setTimeout(() => {
+    if (closed || connectedSettled) return;
+    closed = true;
+    req.destroy();
+    failConnect(new Error(`SSE subscription timed out after ${connectTimeoutMs}ms`));
+  }, connectTimeoutMs);
+
   const req = http.request(options, (res) => {
+    const status = res.statusCode ?? 200;
+    if (status >= 400) {
+      res.resume();
+      closed = true;
+      req.destroy();
+      failConnect(new Error(`SSE subscription failed (HTTP ${status})`));
+      return;
+    }
+
+    if (!connectedSettled) {
+      connectedSettled = true;
+      clearTimeout(connectTimer);
+      onConnected?.();
+    }
+
     let buffer = '';
     res.setEncoding('utf-8');
     res.on('data', (chunk: string) => {
@@ -416,25 +417,48 @@ function subscribeRoomSse(
         }
       }
     });
+    res.on('error', (err) => {
+      clearTimeout(connectTimer);
+      if (!closed) {
+        closed = true;
+        onStreamEnd(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
     res.on('end', () => {
-      if (!closed) onEnd();
+      clearTimeout(connectTimer);
+      if (!closed) {
+        closed = true;
+        onStreamEnd();
+      }
     });
   });
 
-  req.on('error', () => {
-    if (!closed) onEnd();
+  req.on('error', (err) => {
+    clearTimeout(connectTimer);
+    const error = err instanceof Error ? err : new Error(String(err));
+    if (!connectedSettled) {
+      closed = true;
+      failConnect(error);
+      return;
+    }
+    if (!closed) {
+      closed = true;
+      onStreamEnd(error);
+    }
   });
   req.end();
 
   return () => {
     closed = true;
+    clearTimeout(connectTimer);
     req.destroy();
   };
 }
 
 export function runAcpStdioBridge(
   manifest: DaemonManifest,
-  daemonRequest: DaemonRequestFn
+  daemonRequest: DaemonRequestFn,
+  bridgeOptions: { sseConnectTimeoutMs?: number } = {}
 ): void {
   startStdioLineLoop(async (req) => {
     const { id, method, params = {} } = req;
@@ -554,6 +578,17 @@ export function runAcpStdioBridge(
 
         await new Promise<void>((resolve, reject) => {
           let finished = false;
+          let sseConnected = false;
+          let lastRunError: string | null = null;
+          let resolveConnected!: () => void;
+          let rejectConnected!: (err: Error) => void;
+          const connectedPromise = new Promise<void>((resConn, rejConn) => {
+            resolveConnected = resConn;
+            rejectConnected = rejConn;
+          });
+          // Avoid unhandled rejection noise if fail() rejects the outer promise first
+          connectedPromise.catch(() => undefined);
+
           const finish = (stopReason: string) => {
             if (finished) return;
             finished = true;
@@ -562,11 +597,23 @@ export function runAcpStdioBridge(
             resolve();
           };
 
+          const fail = (err: Error) => {
+            if (finished) return;
+            finished = true;
+            unsubscribe();
+            reject(err);
+          };
+
           const unsubscribe = subscribeRoomSse(
             manifest,
             sessionId,
             (evt) => {
               const type = String(evt.type || '');
+              if (type === 'connected') {
+                sseConnected = true;
+                resolveConnected();
+                return;
+              }
               if (type === 'turn.started') {
                 const msg = evt.message as Message | undefined;
                 if (msg) {
@@ -583,35 +630,56 @@ export function runAcpStdioBridge(
                 emitChunk(
                   `\n[Approval Gate] ${approval?.title ?? 'Human approval required'} (${approval?.id ?? ''})\n`
                 );
+              } else if (type === 'turn.completed') {
+                const msg = evt.message as Message | undefined;
+                if (msg?.status === 'error' && msg.content) {
+                  lastRunError = msg.content;
+                }
               } else if (type === 'run.error') {
-                emitChunk(`\n[Error] ${String(evt.error || 'Run failed.')}\n`);
+                lastRunError = String(evt.error || 'Run failed.');
+                emitChunk(`\n[Error] ${lastRunError}\n`);
               } else if (type === 'run.done') {
                 const rs = String(evt.runState || 'idle');
-                finish(rs === 'interrupted' ? 'cancelled' : 'end_turn');
+                if (lastRunError !== null) {
+                  fail(new Error(lastRunError));
+                } else {
+                  finish(rs === 'interrupted' ? 'cancelled' : 'end_turn');
+                }
               }
             },
+            (streamErr) => {
+              fail(
+                streamErr ??
+                  new Error(
+                    sseConnected
+                      ? 'SSE stream terminated unexpectedly before run completion.'
+                      : 'SSE connection closed before subscription was established.'
+                  )
+              );
+            },
             () => {
-              if (!finished) {
-                finished = true;
-                sendResult(id, { stopReason: 'end_turn' });
-                resolve();
-              }
-            }
+              sseConnected = true;
+              resolveConnected();
+            },
+            (err) => {
+              rejectConnected(err);
+              fail(err);
+            },
+            bridgeOptions.sseConnectTimeoutMs ?? 5000
           );
 
-          void daemonRequest<{ plannedTurns?: unknown[] }>(
-            manifest,
-            'POST',
-            `/api/v1/rooms/${encodeURIComponent(sessionId)}/messages`,
-            { content: text, autoRun: true }
-          )
+          void connectedPromise
+            .then(() =>
+              daemonRequest<{ plannedTurns?: unknown[] }>(
+                manifest,
+                'POST',
+                `/api/v1/rooms/${encodeURIComponent(sessionId)}/messages`,
+                { content: text, autoRun: true }
+              )
+            )
             .then((postRes) => {
               if (postRes.status >= 400) {
-                unsubscribe();
-                if (!finished) {
-                  finished = true;
-                  reject(new Error(`Failed to submit prompt (HTTP ${postRes.status})`));
-                }
+                fail(new Error(`Failed to submit prompt (HTTP ${postRes.status})`));
                 return;
               }
               if (Array.isArray(postRes.data.plannedTurns) && postRes.data.plannedTurns.length === 0) {
@@ -622,11 +690,7 @@ export function runAcpStdioBridge(
               }
             })
             .catch((err) => {
-              unsubscribe();
-              if (!finished) {
-                finished = true;
-                reject(err);
-              }
+              fail(err instanceof Error ? err : new Error(String(err)));
             });
         });
         return;
