@@ -343,7 +343,7 @@ export function writeWorkspaceFile(
 export function deleteWorkspaceFile(relativePath: string): void {
   ensureWorkspaceReady();
   const resolved = resolveSafeWorkspacePath(relativePath);
-  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+  if (fs.existsSync(resolved) && fs.lstatSync(resolved).isFile()) {
     fs.unlinkSync(resolved);
   }
 }

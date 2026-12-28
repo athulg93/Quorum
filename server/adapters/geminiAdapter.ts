@@ -6,6 +6,7 @@ import type {
   ReasoningLevel,
   Room,
 } from '../../src/shared/types.ts';
+import { createTimeoutAbortSignal, makeAbortError } from './httpStream.ts';
 import { discoverModelsForAdapter } from './modelCatalog.ts';
 import { buildSystemPrompt, buildTurnPrompt } from './promptBuilder.ts';
 import type {
@@ -95,34 +96,38 @@ export const geminiAdapter: ProviderAdapter = {
       })`
     );
 
-    const stream = await ai.models.generateContentStream({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        thinkingConfig: thinkingLevel ? { thinkingLevel } : undefined,
-      },
-    });
-
+    const timeout = createTimeoutAbortSignal(signal);
     let fullText = '';
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    for await (const chunk of stream) {
-      if (signal.aborted) {
-        const abortErr = new Error('Turn interrupted by human conductor.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
+    try {
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents: prompt,
+        config: {
+          abortSignal: timeout.signal,
+          systemInstruction,
+          thinkingConfig: thinkingLevel ? { thinkingLevel } : undefined,
+        },
+      });
+
+      for await (const chunk of stream) {
+        if (timeout.signal.aborted) {
+          throw timeout.signal.reason instanceof Error ? timeout.signal.reason : makeAbortError();
+        }
+        const delta = chunk.text ?? '';
+        if (delta) {
+          fullText += delta;
+          callbacks.onDelta(delta);
+        }
+        if (chunk.usageMetadata) {
+          inputTokens = chunk.usageMetadata.promptTokenCount;
+          outputTokens = chunk.usageMetadata.candidatesTokenCount;
+        }
       }
-      const delta = chunk.text ?? '';
-      if (delta) {
-        fullText += delta;
-        callbacks.onDelta(delta);
-      }
-      if (chunk.usageMetadata) {
-        inputTokens = chunk.usageMetadata.promptTokenCount;
-        outputTokens = chunk.usageMetadata.candidatesTokenCount;
-      }
+    } finally {
+      timeout.cleanup();
     }
 
     return {

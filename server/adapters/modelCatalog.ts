@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { ProviderAdapterConfig, ReasoningLevel } from '../../src/shared/types.ts';
+import { validateOllamaBaseUrl } from '../secrets.ts';
 import { assertSafeWindowsCmdArgs, buildChildCliEnv } from './cliSecurity.ts';
 import { detectOfficialRuntimeBinary } from './runtimeDetect.ts';
 
@@ -216,6 +217,7 @@ export async function discoverModelsForAdapter(
           const res = await fetch('https://api.openai.com/v1/models', {
             headers: { Authorization: `Bearer ${apiKey}` },
             redirect: 'error',
+            signal: AbortSignal.timeout(5000),
           });
           if (res.ok) {
             const body = (await res.json()) as { data?: Array<{ id?: string }> };
@@ -260,6 +262,7 @@ export async function discoverModelsForAdapter(
               'anthropic-version': '2023-06-01',
             },
             redirect: 'error',
+            signal: AbortSignal.timeout(5000),
           });
           if (res.ok) {
             const body = (await res.json()) as { data?: Array<{ id?: string }> };
@@ -310,16 +313,21 @@ export async function discoverModelsForAdapter(
       const baseUrl = process.env.OLLAMA_BASE_URL?.trim();
       if (baseUrl) {
         try {
-          const parsed = new URL(baseUrl);
-          const res = await fetch(`${parsed.origin}/api/tags`, { redirect: 'error' });
-          if (res.ok) {
-            const body = (await res.json()) as { models?: Array<{ name: string }> };
-            const live = (body.models ?? []).map((m) => m.name).filter(Boolean);
-            if (live.length > 0) {
-              return {
-                models: Array.from(new Set([...live, ...curated])),
-                supportedLevels: ['auto'],
-              };
+          const safeUrl = validateOllamaBaseUrl(baseUrl);
+          if (safeUrl) {
+            const res = await fetch(`${safeUrl}/api/tags`, {
+              redirect: 'error',
+              signal: AbortSignal.timeout(5000),
+            });
+            if (res.ok) {
+              const body = (await res.json()) as { models?: Array<{ name: string }> };
+              const live = (body.models ?? []).map((m) => m.name).filter(Boolean);
+              if (live.length > 0) {
+                return {
+                  models: Array.from(new Set([...live, ...curated])),
+                  supportedLevels: ['auto'],
+                };
+              }
             }
           }
         } catch {

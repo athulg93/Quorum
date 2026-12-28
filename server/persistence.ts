@@ -1619,7 +1619,33 @@ export function loadStore(): QuorumStoreState {
   return cachedStore;
 }
 
+let lastStoreWriteDurationMs = 0;
+let storeWriteFailureCount = 0;
+
+export function getPersistenceDiagnostics(): {
+  lastWriteDurationMs: number;
+  writeFailureCount: number;
+} {
+  return {
+    lastWriteDurationMs: lastStoreWriteDurationMs,
+    writeFailureCount: storeWriteFailureCount,
+  };
+}
+
+function writeFileAtomicSync(targetPath: string, content: string): void {
+  const tempPath = `${targetPath}.tmp`;
+  const fd = fs.openSync(tempPath, 'w', 0o600);
+  try {
+    fs.writeFileSync(fd, content, 'utf-8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tempPath, targetPath);
+}
+
 export function saveStore(state: QuorumStoreState): void {
+  const start = Date.now();
   const dataDir = getDataDir();
   const storePath = getStorePath();
   const backupPath = getBackupStorePath();
@@ -1631,20 +1657,22 @@ export function saveStore(state: QuorumStoreState): void {
       const existingRaw = fs.readFileSync(storePath, 'utf-8');
       const existingParsed: unknown = JSON.parse(existingRaw);
       if (isValidStoreShape(existingParsed)) {
-        const bakTemp = `${backupPath}.tmp`;
-        fs.writeFileSync(bakTemp, existingRaw, 'utf-8');
-        fs.renameSync(bakTemp, backupPath);
+        writeFileAtomicSync(backupPath, existingRaw);
       }
     } catch {
       // Never overwrite a good store.bak.json with corrupt store.json bytes
     }
   }
 
-  const tempPath = `${storePath}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tempPath, storePath);
-  cachedStore = state;
-  cachedStoreDir = dataDir;
+  try {
+    writeFileAtomicSync(storePath, JSON.stringify(state, null, 2));
+    lastStoreWriteDurationMs = Date.now() - start;
+    cachedStore = state;
+    cachedStoreDir = dataDir;
+  } catch (err) {
+    storeWriteFailureCount += 1;
+    throw err;
+  }
 }
 
 /**
