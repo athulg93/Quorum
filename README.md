@@ -36,36 +36,45 @@ You do **not** need API keys or external CLIs to try Quorum—every seat works o
 
 ## Quick Start
 
-### Option A: One-Command Setup & Launch (Recommended)
+Quorum starts with **Manual Relay**, so no API key or provider CLI is required for the first run.
 
-The setup scripts automatically check for **Node.js 22+** (installing via `winget` on Windows or Homebrew on macOS if missing), check/install **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, and **Antigravity (`agy`)** CLIs, install npm packages, initialize `.env`, run preflight checks, and start Quorum at **http://127.0.0.1:3000**.
+### Option A: Lean Setup & Launch (Recommended)
 
-**Windows (PowerShell / Command Prompt):**
+The setup scripts require Node.js 22+, install the locked project dependencies with `npm ci`, create a private `.env` on supported POSIX systems, run preflight, and start Quorum on **http://127.0.0.1:3000**.
+
+They do not silently install OpenAI Codex, Claude Code, Antigravity, or Ollama.
+
+**Windows:**
 ```powershell
 .\setup.cmd
-# Optional flags:
-#   -NoStart          Install & verify only without starting the server
-#   -SkipCliInstall   Skip downloading missing AI CLIs
+# Install/verify only:
+.\setup.cmd -NoStart
+# Explicitly install missing provider CLIs too:
+.\setup.cmd -NoStart -WithClis
 ```
 
 **macOS / Linux:**
 ```bash
 bash ./scripts/setup.sh
-# Optional flags:
-#   --no-start          Install & verify only without starting the server
-#   --skip-cli-install  Skip downloading missing AI CLIs
+# Install/verify only:
+bash ./scripts/setup.sh --no-start
+# Explicitly install missing provider CLIs too:
+bash ./scripts/setup.sh --no-start --with-clis
 ```
+
+Provider CLIs remain optional. Use **Vendors & Runtimes** in the UI for OS-specific installation, sign-in, detection, and the Manual Relay fallback.
 
 ### Option B: Manual Setup
 
 ```bash
-# 1. Install dependencies (or `npm run setup` to check + auto-install CLIs)
-npm install
+# 1. Install the exact locked dependency set
+npm ci
 
-# 2. Optional: copy .env.example -> .env and add API keys or OLLAMA_BASE_URL
+# 2. Optional: create local configuration
 cp .env.example .env
+chmod 600 .env 2>/dev/null || true
 
-# 3. Verify environment & CLI detection
+# 3. Verify environment and detected CLIs
 npm run preflight
 
 # 4. Start development server + UI
@@ -89,9 +98,10 @@ NODE_ENV=production npm start
 
 ### 1. Connect Vendors & Configure Models
 Open **Vendors & Runtimes** in the app sidebar:
-- For **OpenAI Codex**, **Claude Code**, and **Google Antigravity**, click **Detect & Connect** (or **Launch Terminal Sign-In** if not logged in yet).
-- For **Gemini / OpenAI / Anthropic API**, enter your API key under **Connect API** (saved to local `.env`), or configure `OLLAMA_BASE_URL` for local Ollama models.
-- Any unauthenticated vendor automatically stays usable via **Manual Relay**.
+- Manual Relay works immediately without credentials or local runtime installation.
+- For **OpenAI Codex**, **Claude Code**, **Google Antigravity**, and **Ollama**, follow the OS-specific installation checklist, then click **Detect & Connect** (or **Launch Terminal Sign-In** when available).
+- For **Gemini / OpenAI / Anthropic API**, enter an API key under **Connect API** (saved to local `.env`), or configure `OLLAMA_BASE_URL` for local Ollama models.
+- Any unauthenticated vendor can remain usable through **Manual Relay**.
 
 ### 2. Manage Reusable Players & Create a Room
 - Open **Players** to customize reusable AI personas (role, seniority, instructions, `#tags`, default model, and reasoning effort level: `Auto`, `Light`, `Low`, `Medium`, `High`, `XHigh`, `Max`).
@@ -169,7 +179,7 @@ All runtime state is stored locally inside `.quorum-data/` (excluded from Git vi
 # TypeScript type-check
 npm run lint
 
-# Run automated verification suite (30 tests across 7 suites)
+# Run automated verification suite
 npm test
 
 # Production Vite frontend build
@@ -177,6 +187,9 @@ npm run build
 
 # Environment & CLI preflight check
 npm run preflight
+
+# Lean setup without starting the server
+bash ./scripts/setup.sh --no-start
 ```
 
 ---

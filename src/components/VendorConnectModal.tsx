@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   ExternalLink,
+  Laptop,
   LogIn,
   LogOut,
   Server,
@@ -11,6 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import type { ProviderAdapterConfig, Room } from '../shared/types';
+import {
+  clientPlatformLabel,
+  detectClientPlatform,
+  type ClientPlatform,
+} from '../shared/clientPlatform';
 
 interface VendorConnectModalProps {
   isOpen: boolean;
@@ -41,6 +47,29 @@ function isDirectApiAdapter(ad: ProviderAdapterConfig): boolean {
   );
 }
 
+function getInstallCommand(adapter: ProviderAdapterConfig, platform: ClientPlatform): string | null {
+  switch (adapter.runtimeType) {
+    case 'codex_acp':
+      return 'npm install -g @openai/codex';
+    case 'claude_code_headless':
+      return platform === 'windows'
+        ? 'winget install Anthropic.ClaudeCode'
+        : 'curl -fsSL https://claude.ai/install.sh | bash';
+    case 'antigravity_sdk':
+      return platform === 'windows'
+        ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+        : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+    case 'ollama_http':
+      return platform === 'windows'
+        ? null
+        : platform === 'macos'
+          ? 'brew install --cask ollama'
+          : 'curl -fsSL https://ollama.com/install.sh | sh';
+    default:
+      return null;
+  }
+}
+
 export function VendorConnectModal({
   isOpen,
   initialAdapterId,
@@ -64,7 +93,8 @@ export function VendorConnectModal({
   );
   const [accountLabel, setAccountLabel] = useState('');
   const [secretInput, setSecretInput] = useState('');
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
+  const copyResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [busyMode, setBusyMode] = useState<'native' | 'relay' | 'login' | 'secret' | 'disconnect' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [assignedAgentId, setAssignedAgentId] = useState<string | null>(null);
@@ -76,8 +106,20 @@ export function VendorConnectModal({
     }
   }, [isOpen, initialAdapterId]);
 
+  useEffect(() => {
+    return () => {
+      if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
+    };
+  }, []);
+
   const selected =
     selectableVendors.find((a) => a.id === selectedId) ?? selectableVendors[0] ?? null;
+
+  const clientPlatform = detectClientPlatform();
+  const installCommand = selected ? getInstallCommand(selected, clientPlatform) : null;
+  const officialDocsUrl = selected?.officialDocsUrl?.match(/^https?:\/\//i)
+    ? selected.officialDocsUrl
+    : null;
 
   useEffect(() => {
     if (selected) {
@@ -92,14 +134,17 @@ export function VendorConnectModal({
   const isConnected = selected.status === 'ready' || selected.status === 'relay_ready';
   const isApiMode = isDirectApiAdapter(selected);
 
-  const handleCopyCommand = async () => {
-    if (!selected.loginCommand) return;
+  const handleCopyCommand = async (command: string) => {
     try {
-      await navigator.clipboard.writeText(selected.loginCommand);
-      setCopiedCmd(true);
-      setTimeout(() => setCopiedCmd(false), 1600);
+      await navigator.clipboard.writeText(command);
+      setCopiedCommand(command);
+      if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = setTimeout(() => {
+        setCopiedCommand((current) => (current === command ? null : current));
+        copyResetTimer.current = null;
+      }, 1600);
     } catch {
-      // Clipboard unavailable
+      setFeedback('Clipboard access is unavailable. Select and copy the command manually.');
     }
   };
 
@@ -273,9 +318,9 @@ export function VendorConnectModal({
                   {selected.description}
                 </p>
               </div>
-              {selected.officialDocsUrl && (
+              {officialDocsUrl && (
                 <a
-                  href={selected.officialDocsUrl}
+                  href={officialDocsUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0"
@@ -330,6 +375,69 @@ export function VendorConnectModal({
                 </p>
               </div>
             </div>
+
+            {!isApiMode && (
+              <div className="p-4 rounded-lg border border-blue-200 bg-blue-50/40 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Laptop className="w-4 h-4 text-blue-700" />
+                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                      {clientPlatformLabel(clientPlatform)} onboarding checklist
+                    </h3>
+                  </div>
+                  <span className="text-[11px] text-slate-500">Install only what you use</span>
+                </div>
+                <ol className="space-y-2.5 text-xs text-slate-700">
+                  <li className="flex gap-2">
+                    <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-white border border-blue-200 text-blue-700 inline-flex items-center justify-center font-semibold">1</span>
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="font-medium text-slate-900">Install {selected.localBinaryName ?? 'the local runtime'}</div>
+                      {installCommand ? (
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-blue-100 rounded-md font-mono text-[11px] text-slate-800">
+                          <code className="truncate">{installCommand}</code>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyCommand(installCommand)}
+                            className="inline-flex items-center gap-1 font-sans font-medium text-slate-600 hover:text-slate-900 cursor-pointer shrink-0"
+                          >
+                            {copiedCommand === installCommand ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                            <span>{copiedCommand === installCommand ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        </div>
+                      ) : officialDocsUrl ? (
+                        <a
+                          href={officialDocsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-800 font-medium"
+                        >
+                          Open the official download page <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : (
+                        <span className="text-slate-500">Install from the provider’s official documentation.</span>
+                      )}
+                    </div>
+                  </li>
+                  <li className="flex gap-2">
+                    <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-white border border-blue-200 text-blue-700 inline-flex items-center justify-center font-semibold">2</span>
+                    <div>
+                      <div className="font-medium text-slate-900">Sign in or start the local service</div>
+                      <div className="text-slate-600">Use the provider command below, or continue with Manual Relay without signing in.</div>
+                    </div>
+                  </li>
+                  <li className="flex gap-2">
+                    <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-white border border-blue-200 text-blue-700 inline-flex items-center justify-center font-semibold">3</span>
+                    <div>
+                      <div className="font-medium text-slate-900">Detect again</div>
+                      <div className="text-slate-600">Quorum checks the current PATH and reports the resolved local runtime.</div>
+                    </div>
+                  </li>
+                </ol>
+                <div className="pt-2 border-t border-blue-100 text-[11px] text-slate-600">
+                  No API key or local CLI is required to use Quorum through <span className="font-medium text-slate-800">Manual Relay</span>.
+                </div>
+              </div>
+            )}
 
             {/* Sign-in / Session Controls */}
             {isApiMode ? (
@@ -446,15 +554,15 @@ export function VendorConnectModal({
                       <code className="truncate">{selected.loginCommand}</code>
                       <button
                         type="button"
-                        onClick={() => void handleCopyCommand()}
+                        onClick={() => void handleCopyCommand(selected.loginCommand!)}
                         className="inline-flex items-center gap-1 text-xs font-sans font-medium text-slate-600 hover:text-slate-900 cursor-pointer shrink-0"
                       >
-                        {copiedCmd ? (
+                        {copiedCommand === selected.loginCommand ? (
                           <Check className="w-3.5 h-3.5 text-emerald-600" />
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
-                        <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
+                        <span>{copiedCommand === selected.loginCommand ? 'Copied' : 'Copy'}</span>
                       </button>
                     </div>
                   )}

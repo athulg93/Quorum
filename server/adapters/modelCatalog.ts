@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { ProviderAdapterConfig, ReasoningLevel } from '../../src/shared/types.ts';
+import { assertSafeWindowsCmdArgs, buildChildCliEnv } from './cliSecurity.ts';
 import { detectOfficialRuntimeBinary } from './runtimeDetect.ts';
 
 export interface ModelDiscoveryResult {
@@ -30,13 +31,27 @@ function execFileAsync(
   return new Promise((resolve, reject) => {
     const ext = path.extname(filePath).toLowerCase();
     const isWinBatch = process.platform === 'win32' && (ext === '.cmd' || ext === '.bat');
+    if (isWinBatch) {
+      try {
+        assertSafeWindowsCmdArgs([filePath, ...args]);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+    }
     const bin = isWinBatch ? process.env.ComSpec || 'cmd.exe' : filePath;
     const finalArgs = isWinBatch ? ['/d', '/s', '/c', filePath, ...args] : args;
 
     execFile(
       bin,
       finalArgs,
-      { encoding: 'utf-8', timeout: timeoutMs, windowsHide: true },
+      {
+        encoding: 'utf-8',
+        env: buildChildCliEnv(),
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true,
+      },
       (err, stdout, stderr) => {
         if (err && !stdout) {
           reject(err);
