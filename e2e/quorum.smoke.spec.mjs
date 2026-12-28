@@ -155,7 +155,9 @@ test.describe('Quorum Phase 3 browser smoke', () => {
     await page.unroute('**/api/v1/rooms/*/conduct/relay');
 
     await page.getByRole('button', { name: 'Submit Turn', exact: true }).click();
-    await expect(page.getByText('Manual relay smoke response.')).toBeVisible();
+    await expect(
+      page.getByRole('paragraph').filter({ hasText: 'Manual relay smoke response.' })
+    ).toBeVisible();
     await expect(page.getByText('Manual Relay · Waiting for')).toHaveCount(0);
   });
 
