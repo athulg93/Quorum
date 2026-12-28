@@ -190,7 +190,13 @@ npm run preflight
 
 # Lean setup without starting the server
 bash ./scripts/setup.sh --no-start
+
+# Browser smoke suite (after @playwright/test is installed by the packaging track)
+npx playwright install chromium
+npx playwright test
 ```
+
+The Playwright suite uses an isolated directory under the OS temp folder and a loopback-only test server. It does not modify the normal `.quorum-data` workspace.
 
 ---
 
