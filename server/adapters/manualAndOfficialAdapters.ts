@@ -14,6 +14,16 @@ import {
   buildTurnPrompt,
 } from './promptBuilder.ts';
 import { detectOfficialRuntimeBinary } from './runtimeDetect.ts';
+import {
+  assertSafeWindowsCmdArgs,
+  buildChildCliEnv,
+  CliExecutionError,
+  getCliExecutionLimits,
+  killProcessTree,
+  validateCliEffortArg,
+  validateCliModelArg,
+  type CliExecutionLimits,
+} from './cliSecurity.ts';
 import { ensureWorkspaceReady, getWorkspaceRoot } from '../workspace.ts';
 import type {
   AdapterHealthResult,
@@ -33,11 +43,14 @@ function spawnResolvedBinary(
   args: string[],
   cwd: string
 ): ChildProcessWithoutNullStreams {
+  const env = buildChildCliEnv();
   const ext = path.extname(resolvedPath).toLowerCase();
   if (process.platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+    assertSafeWindowsCmdArgs([resolvedPath, ...args]);
     const comspec = process.env.ComSpec || 'cmd.exe';
     return spawn(comspec, ['/d', '/s', '/c', resolvedPath, ...args], {
       cwd,
+      env,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -45,16 +58,16 @@ function spawnResolvedBinary(
   }
   return spawn(resolvedPath, args, {
     cwd,
+    env,
     shell: false,
+    detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
 }
 
 function makeAbortError(): Error {
-  const err = new Error('Turn interrupted by human conductor.');
-  err.name = 'AbortError';
-  return err;
+  return new CliExecutionError('CLI_ABORTED', 'Turn interrupted by human conductor.');
 }
 
 function buildCombinedCliPrompt(input: AdapterTaskInput): string {
@@ -63,13 +76,14 @@ function buildCombinedCliPrompt(input: AdapterTaskInput): string {
   return `${system}\n\n---\n\n${turn}`;
 }
 
-function runNdjsonCli(
+export function runNdjsonCli(
   resolvedPath: string,
   args: string[],
   stdinText: string,
   signal: AbortSignal,
   onLine: (line: string) => void,
-  onResult: () => { text: string; usage?: MessageUsage }
+  onResult: () => { text: string; usage?: MessageUsage },
+  limitOverrides?: Partial<CliExecutionLimits>
 ): Promise<AdapterTaskResult> {
   return new Promise((resolve, reject) => {
     const startTime = Date.now();
@@ -78,31 +92,75 @@ function runNdjsonCli(
       return;
     }
 
-    const child = spawnResolvedBinary(resolvedPath, args, resolveNativeWorkspaceCwd());
+    const limits = getCliExecutionLimits(limitOverrides);
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawnResolvedBinary(resolvedPath, args, resolveNativeWorkspaceCwd());
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
     let stdoutBuf = '';
     let stderrBuf = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
 
+    const timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killProcessTree(child);
+      reject(
+        new CliExecutionError(
+          'CLI_TIMEOUT',
+          `Native CLI timed out after ${limits.timeoutMs}ms.`
+        )
+      );
+    }, limits.timeoutMs);
+    timeoutTimer.unref();
+
     const cleanup = () => {
+      clearTimeout(timeoutTimer);
       signal.removeEventListener('abort', onAbort);
+    };
+
+    const failWithLimit = (stream: 'stdout' | 'stderr', maxBytes: number) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killProcessTree(child);
+      reject(
+        new CliExecutionError(
+          'CLI_OUTPUT_LIMIT',
+          `Native CLI ${stream} exceeded maximum allowed output (${maxBytes} bytes).`
+        )
+      );
     };
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
       cleanup();
-      try {
-        child.kill();
-      } catch {
-        // Ignore kill error
-      }
+      killProcessTree(child);
       reject(makeAbortError());
     };
 
     signal.addEventListener('abort', onAbort, { once: true });
 
+    child.stdin.on('error', () => {
+      // Ignore EPIPE if child exits before stdin finishes writing
+    });
+
     child.stdout.setEncoding('utf-8');
     child.stdout.on('data', (chunk: string) => {
+      if (settled) return;
+      stdoutBytes += Buffer.byteLength(chunk, 'utf-8');
+      if (stdoutBytes > limits.maxStdoutBytes) {
+        failWithLimit('stdout', limits.maxStdoutBytes);
+        return;
+      }
       stdoutBuf += chunk;
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? '';
@@ -114,6 +172,12 @@ function runNdjsonCli(
 
     child.stderr.setEncoding('utf-8');
     child.stderr.on('data', (chunk: string) => {
+      if (settled) return;
+      stderrBytes += Buffer.byteLength(chunk, 'utf-8');
+      if (stderrBytes > limits.maxStderrBytes) {
+        failWithLimit('stderr', limits.maxStderrBytes);
+        return;
+      }
       stderrBuf += chunk;
     });
 
@@ -133,8 +197,15 @@ function runNdjsonCli(
         onLine(stdoutBuf.trim());
       }
 
-      const { text, usage } = onResult();
-      if (code !== 0 && !text) {
+      let result: { text: string; usage?: MessageUsage };
+      try {
+        result = onResult();
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      if (code !== 0 && !result.text) {
         const detail = stderrBuf.trim() || `Process exited with code ${code ?? 'unknown'}.`;
         reject(new Error(detail));
         return;
@@ -142,15 +213,17 @@ function runNdjsonCli(
 
       resolve({
         kind: 'completed',
-        content: text.trim(),
+        content: result.text.trim(),
         usage: {
-          ...usage,
+          ...result.usage,
           durationMs: Date.now() - startTime,
         },
       });
     });
 
-    child.stdin.write(stdinText, 'utf-8');
+    if (stdinText) {
+      child.stdin.write(stdinText, 'utf-8');
+    }
     child.stdin.end();
   });
 }
@@ -165,11 +238,13 @@ export function buildClaudeCodeArgs(mappedModel?: string, effort?: string): stri
     '--tools',
     '',
   ];
-  if (mappedModel) {
-    args.push('--model', mappedModel);
+  const safeModel = validateCliModelArg(mappedModel);
+  if (safeModel) {
+    args.push('--model', safeModel);
   }
-  if (effort) {
-    args.push('--effort', effort);
+  const safeEffort = validateCliEffortArg(effort);
+  if (safeEffort) {
+    args.push('--effort', safeEffort === 'minimal' ? 'low' : safeEffort);
   }
   return args;
 }
@@ -275,12 +350,13 @@ export function buildCodexExecArgs(
   // Always confine native Codex turns to read-only sandbox so all workspace writes
   // flow exclusively through Quorum's extracted artifacts and human approval gates.
   const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only'];
-  const model = modelRaw?.trim();
+  const model = validateCliModelArg(modelRaw);
   if (model && model !== 'codex-default') {
     args.push('--model', model);
   }
-  if (level && level !== 'auto') {
-    const mappedLevel = level === 'minimal' ? 'low' : level;
+  const safeEffort = validateCliEffortArg(level);
+  if (safeEffort) {
+    const mappedLevel = safeEffort === 'minimal' ? 'low' : safeEffort;
     args.push('-c', `model_reasoning_effort=${mappedLevel}`);
   }
   args.push('-');
@@ -359,18 +435,18 @@ export function resolveAntigravityPrintArgs(
   level: AgentInstance['reasoningLevel'],
   promptText: string
 ): string[] {
-  const model = (modelRaw || '').trim();
+  const model = validateCliModelArg(modelRaw) || '';
   const effortSuffixRegex = /-(minimal|low|medium|high|xhigh|max)$/i;
   // Always run in read-only plan + sandbox mode so Antigravity proposes changes
   // through Quorum's approval gates rather than mutating files or running commands directly.
   const args = ['--output-format', 'stream-json', '--mode', 'plan', '--sandbox'];
 
-  const normalizedEffort =
-    level && level !== 'auto'
-      ? level === 'minimal'
-        ? 'low'
-        : level
-      : undefined;
+  const safeEffort = validateCliEffortArg(level);
+  const normalizedEffort = safeEffort
+    ? safeEffort === 'minimal'
+      ? 'low'
+      : safeEffort
+    : undefined;
 
   if (model && model !== 'antigravity-agent' && model !== 'antigravity-fast') {
     if (effortSuffixRegex.test(model) && normalizedEffort) {
@@ -401,7 +477,11 @@ async function runAntigravityAcpNative(
   const model = input.agent.model?.trim();
   const level = input.agent.reasoningLevel;
   const fullPrompt = buildCombinedCliPrompt(input);
+  const ext = path.extname(resolvedPath).toLowerCase();
+  const isWinBatch = process.platform === 'win32' && (ext === '.cmd' || ext === '.bat');
+  // Never pass arbitrary prompt text as a CLI argument through cmd.exe on Windows batch shims.
   const usePrintMode =
+    !isWinBatch &&
     fullPrompt.length <= 28_000 &&
     ((Boolean(model) && model !== 'antigravity-agent' && model !== 'antigravity-fast') ||
       (Boolean(level) && level !== 'auto'));
@@ -495,27 +575,46 @@ async function runAntigravityAcpNative(
       return;
     }
 
+    const limits = getCliExecutionLimits();
     const nativeWorkspaceCwd = resolveNativeWorkspaceCwd();
-    const child = spawnResolvedBinary(resolvedPath, ['acp', '--sandbox'], nativeWorkspaceCwd);
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawnResolvedBinary(resolvedPath, ['acp', '--sandbox'], nativeWorkspaceCwd);
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
     let stdoutBuf = '';
     let stderrBuf = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let fullText = '';
     let acpSessionId: string | null = null;
     let settled = false;
 
     const sendRpc = (payload: Record<string, unknown>) => {
-      child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf-8');
+      if (!child.stdin.destroyed) {
+        child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf-8');
+      }
     };
+
+    const timeoutTimer = setTimeout(() => {
+      finish(
+        new CliExecutionError(
+          'CLI_TIMEOUT',
+          `Antigravity ACP timed out after ${limits.timeoutMs}ms.`
+        )
+      );
+    }, limits.timeoutMs);
+    timeoutTimer.unref();
 
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeoutTimer);
       signal.removeEventListener('abort', onAbort);
-      try {
-        child.kill();
-      } catch {
-        // Ignore
-      }
+      killProcessTree(child);
       if (err) reject(err);
       else {
         resolve({
@@ -542,9 +641,23 @@ async function runAntigravityAcpNative(
     };
 
     signal.addEventListener('abort', onAbort, { once: true });
+    child.stdin.on('error', () => {
+      // Ignore EPIPE if child exits before stdin write finishes
+    });
 
     child.stdout.setEncoding('utf-8');
     child.stdout.on('data', (chunk: string) => {
+      if (settled) return;
+      stdoutBytes += Buffer.byteLength(chunk, 'utf-8');
+      if (stdoutBytes > limits.maxStdoutBytes) {
+        finish(
+          new CliExecutionError(
+            'CLI_OUTPUT_LIMIT',
+            `Antigravity ACP stdout exceeded maximum allowed output (${limits.maxStdoutBytes} bytes).`
+          )
+        );
+        return;
+      }
       stdoutBuf += chunk;
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? '';
@@ -619,6 +732,17 @@ async function runAntigravityAcpNative(
 
     child.stderr.setEncoding('utf-8');
     child.stderr.on('data', (chunk: string) => {
+      if (settled) return;
+      stderrBytes += Buffer.byteLength(chunk, 'utf-8');
+      if (stderrBytes > limits.maxStderrBytes) {
+        finish(
+          new CliExecutionError(
+            'CLI_OUTPUT_LIMIT',
+            `Antigravity ACP stderr exceeded maximum allowed output (${limits.maxStderrBytes} bytes).`
+          )
+        );
+        return;
+      }
       stderrBuf += chunk;
     });
 
@@ -768,26 +892,46 @@ export function checkNativeCliAuthStatus(
   const args = runtimeType === 'claude_code_headless' ? ['auth', 'status'] : ['login', 'status'];
 
   return new Promise((resolve) => {
-    const child = spawnResolvedBinary(resolvedPath, args, resolveNativeWorkspaceCwd());
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawnResolvedBinary(resolvedPath, args, resolveNativeWorkspaceCwd());
+    } catch {
+      resolve({ checked: false, authenticated: true });
+      return;
+    }
     let output = '';
+    let outputBytes = 0;
+    const maxAuthOutputBytes = 64 * 1024;
+    let settled = false;
     const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // Ignore
-      }
+      if (settled) return;
+      settled = true;
+      killProcessTree(child);
       resolve({ checked: false, authenticated: true });
     }, 4000);
+    timer.unref();
 
+    child.stdin.on('error', () => {
+      // Ignore EPIPE if child exits immediately
+    });
     child.stdout.setEncoding('utf-8');
     child.stderr.setEncoding('utf-8');
-    child.stdout.on('data', (d: string) => (output += d));
-    child.stderr.on('data', (d: string) => (output += d));
+    const appendOutput = (d: string) => {
+      if (settled || outputBytes >= maxAuthOutputBytes) return;
+      outputBytes += Buffer.byteLength(d, 'utf-8');
+      output += d.slice(0, maxAuthOutputBytes);
+    };
+    child.stdout.on('data', appendOutput);
+    child.stderr.on('data', appendOutput);
     child.on('error', () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       resolve({ checked: false, authenticated: true });
     });
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       const text = output.trim();
 
@@ -836,11 +980,14 @@ export function launchNativeCliLogin(
 
   const loginArgs =
     runtimeType === 'claude_code_headless' ? ['auth', 'login'] : ['login'];
+  const env = buildChildCliEnv();
 
   if (process.platform === 'win32') {
+    assertSafeWindowsCmdArgs([resolvedPath, ...loginArgs]);
     const comspec = process.env.ComSpec || 'cmd.exe';
     const child = spawn(comspec, ['/c', 'start', '""', resolvedPath, ...loginArgs], {
       detached: true,
+      env,
       stdio: 'ignore',
       shell: false,
     });
@@ -850,6 +997,7 @@ export function launchNativeCliLogin(
 
   const child = spawn(resolvedPath, loginArgs, {
     detached: true,
+    env,
     stdio: 'ignore',
     shell: false,
   });

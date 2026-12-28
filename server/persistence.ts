@@ -14,23 +14,27 @@ import type {
 } from '../src/shared/types.ts';
 import { ensureWorkspaceReady, readWorkspaceFileIfExists } from './workspace.ts';
 import { readCodexLocalCatalog } from './adapters/modelCatalog.ts';
+import {
+  getApprovalTxFilePath,
+  getBackupStoreFilePath,
+  getQuorumDataDir,
+  getStoreFilePath,
+} from './dataPaths.ts';
 
 function getDataDir(): string {
-  return process.env.QUORUM_DATA_DIR
-    ? path.resolve(process.env.QUORUM_DATA_DIR)
-    : path.resolve(process.cwd(), '.quorum-data');
+  return getQuorumDataDir();
 }
 
 function getStorePath(): string {
-  return path.resolve(getDataDir(), 'store.json');
+  return getStoreFilePath();
 }
 
 function getBackupStorePath(): string {
-  return path.resolve(getDataDir(), 'store.bak.json');
+  return getBackupStoreFilePath();
 }
 
 function getApprovalTxPath(): string {
-  return path.resolve(getDataDir(), 'approval-tx.json');
+  return getApprovalTxFilePath();
 }
 
 export interface ApprovalTransactionRecord {

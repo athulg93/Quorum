@@ -2,15 +2,10 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { WorkspaceFileDetail, WorkspaceFileEntry } from '../src/shared/types.ts';
-
-function getDataRoot(): string {
-  return process.env.QUORUM_DATA_DIR
-    ? path.resolve(process.env.QUORUM_DATA_DIR)
-    : path.resolve(process.cwd(), '.quorum-data');
-}
+import { getWorkspaceDirPath } from './dataPaths.ts';
 
 export function getWorkspaceRoot(): string {
-  return path.resolve(getDataRoot(), 'workspace');
+  return getWorkspaceDirPath();
 }
 
 const SEED_FILES: Record<string, string> = {

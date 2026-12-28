@@ -4,6 +4,12 @@ import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
+import {
+  ensurePrivateDir,
+  getDaemonManifestPath,
+  getDaemonSocketPath,
+  getQuorumDataDir,
+} from './dataPaths.ts';
 
 export interface DaemonManifest {
   version: string;
@@ -30,16 +36,18 @@ export interface PublicDaemonInfo {
 }
 
 const QUORUM_VERSION = '0.1.0';
-const PROJECT_DATA_DIR = path.resolve(process.cwd(), '.quorum-data');
-const PROJECT_MANIFEST_PATH = path.resolve(PROJECT_DATA_DIR, 'daemon.json');
-const PROJECT_SOCKET_PATH = path.resolve(PROJECT_DATA_DIR, 'quorum.sock');
-
 const HOME_QUORUM_DIR = path.join(os.homedir(), '.quorum');
 const HOME_MANIFEST_PATH = path.join(HOME_QUORUM_DIR, 'daemon.json');
 
 interface SseTicketEntry {
   roomId: string;
   expiresAt: number;
+}
+
+interface ParsedHost {
+  hostname: string;
+  port: string | null;
+  normalized: string;
 }
 
 function sha256Buffer(value: string): Buffer {
@@ -53,13 +61,56 @@ function safeTokenMatch(provided: string, expected: string): boolean {
 
 function normalizeHostHeader(raw: string | undefined): string {
   if (!raw) return '';
-  // X-Forwarded-Host may contain comma-separated proxy hops; take the first entry
   return raw.split(',')[0].trim().toLowerCase();
+}
+
+function parseHostHeader(raw: string): ParsedHost | null {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+
+  if (clean.startsWith('[')) {
+    const ipv6Match = clean.match(/^(\[[0-9a-f:]+\])(?::(\d{1,5}))?$/);
+    if (!ipv6Match) return null;
+    const hostname = ipv6Match[1].slice(1, -1);
+    const port = ipv6Match[2] ?? null;
+    if (port && Number(port) > 65535) return null;
+    return { hostname, port, normalized: port ? `[${hostname}]:${port}` : `[${hostname}]` };
+  }
+
+  const match = clean.match(/^([a-z0-9.-]+)(?::(\d{1,5}))?$/);
+  if (!match) return null;
+  const hostname = match[1];
+  const port = match[2] ?? null;
+  if (port && Number(port) > 65535) return null;
+  return { hostname, port, normalized: port ? `${hostname}:${port}` : hostname };
 }
 
 function isLoopbackHost(hostname: string): boolean {
   const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
+}
+
+function isTrustedProxyEnabled(): boolean {
+  return process.env.QUORUM_TRUST_PROXY === 'true';
+}
+
+function getExplicitAllowedHosts(): string[] {
+  const raw = process.env.QUORUM_ALLOWED_HOSTS?.trim();
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
 }
 
 export class QuorumDaemonSecurity {
@@ -87,8 +138,34 @@ export class QuorumDaemonSecurity {
   public getBindHost(): string {
     const envHost = process.env.QUORUM_HOST?.trim();
     if (envHost) return envHost;
-    // Default to 0.0.0.0 in hosted/preview containers; `quorum start` passes QUORUM_HOST=127.0.0.1
-    return '0.0.0.0';
+    // Safe local-first default: bind loopback only unless explicitly opted in via QUORUM_HOST.
+    return '127.0.0.1';
+  }
+
+  private resolveRequestHost(req: Request): ParsedHost | null {
+    const rawDirect = normalizeHostHeader(req.header('host'));
+    const rawForwarded = isTrustedProxyEnabled()
+      ? normalizeHostHeader(req.header('x-forwarded-host'))
+      : '';
+    return parseHostHeader(rawForwarded || rawDirect);
+  }
+
+  private isAllowedHost(parsed: ParsedHost): boolean {
+    const explicit = getExplicitAllowedHosts();
+    if (explicit.includes(parsed.normalized) || explicit.includes(parsed.hostname)) {
+      return true;
+    }
+
+    if (isLoopbackHost(parsed.hostname)) {
+      return true;
+    }
+
+    const bindClean = this.bindHost.toLowerCase().replace(/^\[|\]$/g, '');
+    if (bindClean && bindClean !== '0.0.0.0' && bindClean !== '::') {
+      return parsed.hostname === bindClean;
+    }
+
+    return false;
   }
 
   public isValidDaemonToken(candidate: string): boolean {
@@ -156,16 +233,21 @@ export class QuorumDaemonSecurity {
    * Strict Origin + Host DNS-rebinding protection middleware for /api/v1/*
    */
   public originGuardMiddleware = (req: Request, res: Response, next: NextFunction): void => {
-    const forwardedHost = normalizeHostHeader(req.header('x-forwarded-host'));
-    const directHost = normalizeHostHeader(req.header('host'));
-    const expectedHost = forwardedHost || directHost;
-
-    // Allow requests arriving over local Unix Domain Socket without Host restrictions
     const isUnixSocket = Boolean(req.socket && !req.socket.remoteAddress);
+    const expectedHost = this.resolveRequestHost(req);
+    const directHost = parseHostHeader(normalizeHostHeader(req.header('host')));
 
-    if (!isUnixSocket && !expectedHost) {
-      res.status(400).json({ error: 'Missing Host header.' });
-      return;
+    if (!isUnixSocket) {
+      if (!expectedHost) {
+        res.status(400).json({ error: 'Missing or invalid Host header.' });
+        return;
+      }
+      if (!this.isAllowedHost(expectedHost)) {
+        res.status(403).json({
+          error: 'Untrusted Host header blocked by Quorum local daemon security policy.',
+        });
+        return;
+      }
     }
 
     const originHeader = req.header('origin');
@@ -179,12 +261,18 @@ export class QuorumDaemonSecurity {
       }
 
       const originHost = parsedOrigin.host.toLowerCase();
-      const sameOrigin = originHost === expectedHost || originHost === directHost;
-      const isAllowedWebview = parsedOrigin.protocol === 'vscode-webview:';
+      const sameOrigin =
+        Boolean(expectedHost && originHost === expectedHost.normalized) ||
+        Boolean(directHost && this.isAllowedHost(directHost) && originHost === directHost.normalized);
+      const isExpectedLoopback = Boolean(expectedHost && isLoopbackHost(expectedHost.hostname));
+      const isAllowedWebview =
+        parsedOrigin.protocol === 'vscode-webview:' &&
+        process.env.QUORUM_ALLOW_VSCODE_WEBVIEW !== 'false' &&
+        isExpectedLoopback;
       const isLocalOrigin =
         (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') &&
         isLoopbackHost(parsedOrigin.hostname) &&
-        isLoopbackHost(expectedHost.split(':')[0] || '');
+        isExpectedLoopback;
 
       if (!sameOrigin && !isAllowedWebview && !isLocalOrigin) {
         res.status(403).json({
@@ -230,9 +318,12 @@ export class QuorumDaemonSecurity {
       return;
     }
 
-    const forwardedHost = normalizeHostHeader(req.header('x-forwarded-host'));
-    const directHost = normalizeHostHeader(req.header('host'));
-    const expectedHost = forwardedHost || directHost;
+    const expectedHost = this.resolveRequestHost(req);
+    const directHost = parseHostHeader(normalizeHostHeader(req.header('host')));
+    if (!expectedHost || !this.isAllowedHost(expectedHost)) {
+      res.status(403).json({ error: 'Untrusted Host header on session bootstrap.' });
+      return;
+    }
 
     const referer = req.header('referer');
     const origin = req.header('origin');
@@ -242,7 +333,10 @@ export class QuorumDaemonSecurity {
       try {
         const parsed = new URL(sourceUrl);
         const sourceHost = parsed.host.toLowerCase();
-        if (sourceHost !== expectedHost && sourceHost !== directHost) {
+        const matchesExpected = sourceHost === expectedHost.normalized;
+        const matchesDirect =
+          Boolean(directHost && this.isAllowedHost(directHost) && sourceHost === directHost.normalized);
+        if (!matchesExpected && !matchesDirect) {
           res.status(403).json({ error: 'Origin mismatch on session bootstrap.' });
           return;
         }
@@ -284,7 +378,13 @@ export class QuorumDaemonSecurity {
     // EventSource SSE route: accept single-use room-scoped ticket query parameter
     const sseMatch = req.path.match(/^\/rooms\/([^/]+)\/events$/);
     if (sseMatch && req.method === 'GET') {
-      const roomId = decodeURIComponent(sseMatch[1]);
+      let roomId: string;
+      try {
+        roomId = decodeURIComponent(sseMatch[1]);
+      } catch {
+        res.status(400).json({ error: 'Malformed room ID in SSE URL.' });
+        return;
+      }
       const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
       if (ticket && this.consumeSseTicket(ticket, roomId)) {
         next();
@@ -304,34 +404,63 @@ export class QuorumDaemonSecurity {
     this.bindHost = host;
     this.bindPort = port;
 
-    // 1. Optional POSIX Unix Domain Socket (0600) for zero-TCP local CLI/IDE communication
+    const projectDataDir = getQuorumDataDir();
+    const projectManifestPath = getDaemonManifestPath();
+    const projectSocketPath = getDaemonSocketPath();
+
+    // 1. Optional POSIX Unix Domain Socket (0600 inside 0700 dir) for zero-TCP local CLI/IDE communication
     if (process.platform !== 'win32' && process.env.QUORUM_IPC_SOCKET !== 'false') {
       try {
-        fs.mkdirSync(PROJECT_DATA_DIR, { recursive: true, mode: 0o700 });
-        if (fs.existsSync(PROJECT_SOCKET_PATH)) {
-          fs.unlinkSync(PROJECT_SOCKET_PATH);
-        }
-        const server = http.createServer(app);
-        await new Promise<void>((resolve, reject) => {
-          server.once('error', reject);
-          server.listen(PROJECT_SOCKET_PATH, () => {
-            try {
-              fs.chmodSync(PROJECT_SOCKET_PATH, 0o600);
-            } catch {
-              // Best-effort permission tightening
+        // Enforce 0700 on parent directory before creating the socket so other local users cannot traverse it
+        ensurePrivateDir(projectDataDir);
+        let socketOccupiedByLivePid = false;
+        if (fs.existsSync(projectSocketPath)) {
+          try {
+            if (fs.existsSync(projectManifestPath)) {
+              const existing = JSON.parse(
+                fs.readFileSync(projectManifestPath, 'utf-8')
+              ) as Partial<DaemonManifest>;
+              if (
+                existing.pid &&
+                existing.pid !== process.pid &&
+                existing.socketPath === projectSocketPath &&
+                isPidAlive(existing.pid)
+              ) {
+                socketOccupiedByLivePid = true;
+              }
             }
-            resolve();
+          } catch {
+            // Unreadable stale manifest — treat socket as stale
+          }
+          if (!socketOccupiedByLivePid) {
+            fs.unlinkSync(projectSocketPath);
+          }
+        }
+        if (!socketOccupiedByLivePid) {
+          const server = http.createServer(app);
+          await new Promise<void>((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(projectSocketPath, () => {
+              try {
+                fs.chmodSync(projectSocketPath, 0o600);
+              } catch {
+                // Best-effort permission tightening
+              }
+              resolve();
+            });
           });
-        });
-        this.ipcServer = server;
-        this.socketPath = PROJECT_SOCKET_PATH;
+          this.ipcServer = server;
+          this.socketPath = projectSocketPath;
+        } else {
+          this.socketPath = null;
+        }
       } catch {
         this.socketPath = null;
       }
     }
 
     // 2. Write atomic 0600 discovery manifests for CLI & IDE auto-discovery
-    const clientHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+    const clientHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
     const manifest: DaemonManifest = {
       version: QUORUM_VERSION,
       pid: process.pid,
@@ -346,7 +475,7 @@ export class QuorumDaemonSecurity {
     const writtenPaths: string[] = [];
     const writeManifestAtomic = (dir: string, targetPath: string) => {
       try {
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        ensurePrivateDir(dir);
         const tmpPath = `${targetPath}.${process.pid}.tmp`;
         fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2), {
           encoding: 'utf-8',
@@ -360,46 +489,58 @@ export class QuorumDaemonSecurity {
       }
     };
 
-    writeManifestAtomic(PROJECT_DATA_DIR, PROJECT_MANIFEST_PATH);
-    writeManifestAtomic(HOME_QUORUM_DIR, HOME_MANIFEST_PATH);
+    writeManifestAtomic(projectDataDir, projectManifestPath);
+    if (process.env.QUORUM_DISABLE_HOME_MANIFEST !== 'true') {
+      writeManifestAtomic(HOME_QUORUM_DIR, HOME_MANIFEST_PATH);
+    }
     this.manifestPaths = writtenPaths;
 
     this.registerCleanupHooks();
+  }
+
+  public close(): void {
+    if (this.ipcServer) {
+      try {
+        this.ipcServer.close();
+      } catch {
+        // Ignore
+      }
+      this.ipcServer = null;
+    }
+
+    let ownsSocket = true;
+    for (const manifestPath of this.manifestPaths) {
+      try {
+        if (!fs.existsSync(manifestPath)) continue;
+        const raw = fs.readFileSync(manifestPath, 'utf-8');
+        const parsed = JSON.parse(raw) as Partial<DaemonManifest>;
+        if (parsed.pid && parsed.pid !== process.pid && parsed.socketPath === this.socketPath) {
+          ownsSocket = false;
+        }
+        if (parsed.pid === process.pid) {
+          fs.unlinkSync(manifestPath);
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (ownsSocket && this.socketPath && fs.existsSync(this.socketPath)) {
+      try {
+        fs.unlinkSync(this.socketPath);
+      } catch {
+        // Ignore
+      }
+    }
+    this.socketPath = null;
+    this.manifestPaths = [];
   }
 
   private registerCleanupHooks(): void {
     if (this.cleanupRegistered) return;
     this.cleanupRegistered = true;
 
-    const cleanup = () => {
-      if (this.ipcServer) {
-        try {
-          this.ipcServer.close();
-        } catch {
-          // Ignore
-        }
-        this.ipcServer = null;
-      }
-      if (this.socketPath && fs.existsSync(this.socketPath)) {
-        try {
-          fs.unlinkSync(this.socketPath);
-        } catch {
-          // Ignore
-        }
-      }
-      for (const manifestPath of this.manifestPaths) {
-        try {
-          if (!fs.existsSync(manifestPath)) continue;
-          const raw = fs.readFileSync(manifestPath, 'utf-8');
-          const parsed = JSON.parse(raw) as Partial<DaemonManifest>;
-          if (parsed.pid === process.pid) {
-            fs.unlinkSync(manifestPath);
-          }
-        } catch {
-          // Ignore
-        }
-      }
-    };
+    const cleanup = () => this.close();
 
     process.once('exit', cleanup);
     process.once('SIGINT', () => {
@@ -414,5 +555,5 @@ export class QuorumDaemonSecurity {
 }
 
 export function getCandidateManifestPaths(): string[] {
-  return [PROJECT_MANIFEST_PATH, HOME_MANIFEST_PATH];
+  return [getDaemonManifestPath(), HOME_MANIFEST_PATH];
 }

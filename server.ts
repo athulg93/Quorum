@@ -66,7 +66,7 @@ export function createQuorumApp(): {
   daemon: QuorumDaemonSecurity;
 } {
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', process.env.QUORUM_TRUST_PROXY === 'true' ? 1 : false);
   app.use(express.json({ limit: '4mb' }));
 
   const daemon = new QuorumDaemonSecurity();
