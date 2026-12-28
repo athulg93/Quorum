@@ -179,62 +179,75 @@ function maybeExtractArtifactAndProposalInTx(
     agent.permissions.canProposeEdits &&
     (agent.permissions.requiresApproval || store.preferences.requireWorkspaceApproval)
   ) {
-    const previousContent = readWorkspaceFileIfExists(candidate.targetWorkspacePath);
-    const existingRevisionTarget = targetRevisionApprovalId
-      ? store.approvals.find(
-          (a) => a.id === targetRevisionApprovalId && a.roomId === room.id && a.status === 'pending'
-        )
-      : store.approvals.find(
-          (a) => a.roomId === room.id && a.status === 'pending' && Boolean(a.revisedFromApprovalId)
-        );
-
-    if (existingRevisionTarget) {
-      // Update the bound revision approval in place with the concrete workspace edit proposal
-      existingRevisionTarget.requestingAgentId = agent.id;
-      existingRevisionTarget.requestingAgentName = `${agent.name} (${agent.role})`;
-      existingRevisionTarget.actionType = 'apply_workspace_edit';
-      existingRevisionTarget.title = `Apply revised update to ${candidate.targetWorkspacePath}`;
-      existingRevisionTarget.summary = `${agent.name} submitted a revised edit for ${candidate.targetWorkspacePath}.`;
-      existingRevisionTarget.targetPath = candidate.targetWorkspacePath;
-      existingRevisionTarget.proposedContent = candidate.content;
-      existingRevisionTarget.previousContent = previousContent;
-      existingRevisionTarget.revisionSubmitted = true;
-      approval = existingRevisionTarget;
-    } else {
-      approval = {
-        id: createId('apr'),
-        roomId: room.id,
-        requestingAgentId: agent.id,
-        requestingAgentName: `${agent.name} (${agent.role})`,
-        actionType: 'apply_workspace_edit',
-        title: `Apply proposed update to ${candidate.targetWorkspacePath}`,
-        summary: `${agent.name} proposed an update to ${candidate.targetWorkspacePath}. Review the diff before writing to the local sandbox workspace.`,
-        targetPath: candidate.targetWorkspacePath,
-        proposedContent: candidate.content,
-        previousContent,
-        status: 'pending',
-        createdAt: new Date().toISOString(),
-      };
-      store.approvals.unshift(approval);
+    let previousContent: string | undefined;
+    let pathSafe = true;
+    try {
+      previousContent = readWorkspaceFileIfExists(candidate.targetWorkspacePath);
+    } catch (err) {
+      console.warn(
+        `[Quorum] Skipping workspace edit proposal for invalid path "${candidate.targetWorkspacePath}":`,
+        err instanceof Error ? err.message : err
+      );
+      pathSafe = false;
     }
 
-    appendAuditEvent(store, {
-      roomId: room.id,
-      protocol: 'ACP',
-      method: 'session/request_permission',
-      actor: `${agent.name} (${agent.role})`,
-      summary: `Requested human approval to write ${candidate.targetWorkspacePath}`,
-      payload: {
-        jsonrpc: '2.0',
-        method: 'session/request_permission',
-        params: {
-          approvalId: approval.id,
-          action: 'workspace.writeFile',
+    if (pathSafe) {
+      const existingRevisionTarget = targetRevisionApprovalId
+        ? store.approvals.find(
+            (a) => a.id === targetRevisionApprovalId && a.roomId === room.id && a.status === 'pending'
+          )
+        : undefined;
+
+      let resolvedApproval: ApprovalRequest;
+      if (existingRevisionTarget) {
+        // Update the bound revision approval in place with the concrete workspace edit proposal
+        existingRevisionTarget.requestingAgentId = agent.id;
+        existingRevisionTarget.requestingAgentName = `${agent.name} (${agent.role})`;
+        existingRevisionTarget.actionType = 'apply_workspace_edit';
+        existingRevisionTarget.title = `Apply revised update to ${candidate.targetWorkspacePath}`;
+        existingRevisionTarget.summary = `${agent.name} submitted a revised edit for ${candidate.targetWorkspacePath}.`;
+        existingRevisionTarget.targetPath = candidate.targetWorkspacePath;
+        existingRevisionTarget.proposedContent = candidate.content;
+        existingRevisionTarget.previousContent = previousContent;
+        existingRevisionTarget.revisionSubmitted = true;
+        resolvedApproval = existingRevisionTarget;
+      } else {
+        resolvedApproval = {
+          id: createId('apr'),
+          roomId: room.id,
+          requestingAgentId: agent.id,
+          requestingAgentName: `${agent.name} (${agent.role})`,
+          actionType: 'apply_workspace_edit',
+          title: `Apply proposed update to ${candidate.targetWorkspacePath}`,
+          summary: `${agent.name} proposed an update to ${candidate.targetWorkspacePath}. Review the diff before writing to the local sandbox workspace.`,
           targetPath: candidate.targetWorkspacePath,
+          proposedContent: candidate.content,
+          previousContent,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+        };
+        store.approvals.unshift(resolvedApproval);
+      }
+      approval = resolvedApproval;
+
+      appendAuditEvent(store, {
+        roomId: room.id,
+        protocol: 'ACP',
+        method: 'session/request_permission',
+        actor: `${agent.name} (${agent.role})`,
+        summary: `Requested human approval to write ${candidate.targetWorkspacePath}`,
+        payload: {
+          jsonrpc: '2.0',
+          method: 'session/request_permission',
+          params: {
+            approvalId: resolvedApproval.id,
+            action: 'workspace.writeFile',
+            targetPath: candidate.targetWorkspacePath,
+          },
         },
-      },
-    });
-    pendingEvents.push({ type: 'approval.requested', roomId: room.id, approval });
+      });
+      pendingEvents.push({ type: 'approval.requested', roomId: room.id, approval: resolvedApproval });
+    }
   }
 
   return { artifact, approval };

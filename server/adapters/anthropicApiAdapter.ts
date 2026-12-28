@@ -4,6 +4,7 @@ import type {
   ProviderAdapterConfig,
   Room,
 } from '../../src/shared/types.ts';
+import { createTimeoutAbortSignal, readLineStream } from './httpStream.ts';
 import { discoverModelsForAdapter } from './modelCatalog.ts';
 import { buildSystemPrompt, buildTurnPrompt } from './promptBuilder.ts';
 import { recordHttpRateLimitHeaders } from './quotaService.ts';
@@ -66,65 +67,52 @@ export const anthropicApiAdapter: ProviderAdapter = {
       `Streaming via Anthropic API (${model}${thinkingBudget ? ` · ${level}` : ''})`
     );
 
-    const res = await fetch(ANTHROPIC_MESSAGES_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      redirect: 'error',
-      signal,
-      body: JSON.stringify({
-        model,
-        max_tokens: thinkingBudget ? thinkingBudget + 2048 : 2048,
-        stream: true,
-        ...(thinkingBudget
-          ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } }
-          : {}),
-        system: buildSystemPrompt(input),
-        messages: [{ role: 'user', content: buildTurnPrompt(input) }],
-      }),
-    });
-
-    recordHttpRateLimitHeaders(input.config.id, res.headers, 'anthropic');
-
-    if (!res.ok || !res.body) {
-      const errBody = await res.text().catch(() => '');
-      let message = `Anthropic API returned HTTP ${res.status}`;
-      try {
-        const parsed = JSON.parse(errBody) as { error?: { message?: string } };
-        if (parsed.error?.message) message = parsed.error.message;
-      } catch {
-        // Keep HTTP status message
-      }
-      throw new Error(message);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    const timeout = createTimeoutAbortSignal(signal);
     let fullText = '';
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    while (true) {
-      if (signal.aborted) {
-        const abortErr = new Error('Turn interrupted by human conductor.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+    try {
+      const res = await fetch(ANTHROPIC_MESSAGES_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        redirect: 'error',
+        signal: timeout.signal,
+        body: JSON.stringify({
+          model,
+          max_tokens: thinkingBudget ? thinkingBudget + 2048 : 2048,
+          stream: true,
+          ...(thinkingBudget
+            ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } }
+            : {}),
+          system: buildSystemPrompt(input),
+          messages: [{ role: 'user', content: buildTurnPrompt(input) }],
+        }),
+      });
 
-      for (const rawLine of lines) {
+      recordHttpRateLimitHeaders(input.config.id, res.headers, 'anthropic');
+
+      if (!res.ok || !res.body) {
+        const errBody = await res.text().catch(() => '');
+        let message = `Anthropic API returned HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(errBody) as { error?: { message?: string } };
+          if (parsed.error?.message) message = parsed.error.message;
+        } catch {
+          // Keep HTTP status message
+        }
+        throw new Error(message);
+      }
+
+      await readLineStream(res.body, timeout.signal, (rawLine) => {
         const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
+        if (!line.startsWith('data:')) return;
         const payload = line.slice(5).trim();
-        if (!payload) continue;
+        if (!payload) return;
         try {
           const parsed = JSON.parse(payload) as {
             type?: string;
@@ -143,7 +131,9 @@ export const anthropicApiAdapter: ProviderAdapter = {
         } catch {
           // Ignore malformed SSE fragment
         }
-      }
+      });
+    } finally {
+      timeout.cleanup();
     }
 
     return {

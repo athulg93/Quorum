@@ -4,6 +4,7 @@ import type {
   ProviderAdapterConfig,
   Room,
 } from '../../src/shared/types.ts';
+import { createTimeoutAbortSignal, readLineStream } from './httpStream.ts';
 import { discoverModelsForAdapter } from './modelCatalog.ts';
 import { buildSystemPrompt, buildTurnPrompt } from './promptBuilder.ts';
 import { recordHttpRateLimitHeaders } from './quotaService.ts';
@@ -66,64 +67,51 @@ export const openaiApiAdapter: ProviderAdapter = {
       `Streaming via OpenAI API (${model}${reasoningEffort ? ` · ${reasoningEffort}` : ''})`
     );
 
-    const res = await fetch(OPENAI_CHAT_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      redirect: 'error',
-      signal,
-      body: JSON.stringify({
-        model,
-        stream: true,
-        stream_options: { include_usage: true },
-        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-        messages: [
-          { role: 'system', content: buildSystemPrompt(input) },
-          { role: 'user', content: buildTurnPrompt(input) },
-        ],
-      }),
-    });
-
-    recordHttpRateLimitHeaders(input.config.id, res.headers, 'openai');
-
-    if (!res.ok || !res.body) {
-      const errBody = await res.text().catch(() => '');
-      let message = `OpenAI API returned HTTP ${res.status}`;
-      try {
-        const parsed = JSON.parse(errBody) as { error?: { message?: string } };
-        if (parsed.error?.message) message = parsed.error.message;
-      } catch {
-        // Keep HTTP status message
-      }
-      throw new Error(message);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    const timeout = createTimeoutAbortSignal(signal);
     let fullText = '';
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    while (true) {
-      if (signal.aborted) {
-        const abortErr = new Error('Turn interrupted by human conductor.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+    try {
+      const res = await fetch(OPENAI_CHAT_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        redirect: 'error',
+        signal: timeout.signal,
+        body: JSON.stringify({
+          model,
+          stream: true,
+          stream_options: { include_usage: true },
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+          messages: [
+            { role: 'system', content: buildSystemPrompt(input) },
+            { role: 'user', content: buildTurnPrompt(input) },
+          ],
+        }),
+      });
 
-      for (const rawLine of lines) {
+      recordHttpRateLimitHeaders(input.config.id, res.headers, 'openai');
+
+      if (!res.ok || !res.body) {
+        const errBody = await res.text().catch(() => '');
+        let message = `OpenAI API returned HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(errBody) as { error?: { message?: string } };
+          if (parsed.error?.message) message = parsed.error.message;
+        } catch {
+          // Keep HTTP status message
+        }
+        throw new Error(message);
+      }
+
+      await readLineStream(res.body, timeout.signal, (rawLine) => {
         const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
+        if (!line.startsWith('data:')) return;
         const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
+        if (!payload || payload === '[DONE]') return;
         try {
           const parsed = JSON.parse(payload) as {
             choices?: Array<{ delta?: { content?: string } }>;
@@ -141,7 +129,9 @@ export const openaiApiAdapter: ProviderAdapter = {
         } catch {
           // Ignore malformed SSE fragment
         }
-      }
+      });
+    } finally {
+      timeout.cleanup();
     }
 
     return {

@@ -57,6 +57,14 @@ import {
   tryReadWorkspaceFile,
   writeWorkspaceFile,
 } from './server/workspace.ts';
+import {
+  asNonEmptyString,
+  isCollaborationMode,
+  isReasoningLevel,
+  isWithinMaxLength,
+  MAX_TEXT_LENGTH,
+  MAX_TITLE_LENGTH,
+} from './server/validation.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -114,6 +122,11 @@ export function createQuorumApp(): {
   // Issue single-use 30s SSE ticket for browser EventSource authentication
   app.post('/api/v1/rooms/:roomId/events/ticket', (req, res) => {
     const { roomId } = req.params;
+    const store = loadStore();
+    if (!store.rooms.some((r) => r.id === roomId)) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
     const issued = daemon.issueSseTicket(roomId);
     res.setHeader('Cache-Control', 'no-store');
     res.json(issued);
@@ -127,21 +140,47 @@ export function createQuorumApp(): {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    let closed = false;
     const send = (payload: unknown) => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (closed || res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        cleanup();
+      }
     };
 
-    send({ type: 'connected', roomId });
     const unsubscribe = subscribeRoomEvents(roomId, (event) => send(event));
     const heartbeat = setInterval(() => {
-      res.write(': keep-alive\n\n');
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return;
+      }
+      try {
+        res.write(': keep-alive\n\n');
+      } catch {
+        cleanup();
+      }
     }, 20000);
+    heartbeat.unref?.();
 
-    req.on('close', () => {
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(heartbeat);
       unsubscribe();
-      res.end();
-    });
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    };
+
+    req.on('close', cleanup);
+    res.on('error', cleanup);
+    send({ type: 'connected', roomId });
   });
 
   const normalizeTags = (raw: unknown): string[] => {
@@ -185,8 +224,14 @@ export function createQuorumApp(): {
       isSupervisor = false,
     } = req.body as Partial<PlayerProfile>;
 
-    if (!name || typeof name !== 'string' || !name.trim()) {
-      res.status(400).json({ error: 'Player name is required.' });
+    const nameCheck = asNonEmptyString(name, 'Player name', MAX_TITLE_LENGTH);
+    if (!nameCheck.ok) {
+      res.status(400).json({ error: nameCheck.error });
+      return;
+    }
+
+    if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
+      res.status(400).json({ error: 'Invalid reasoningLevel value.' });
       return;
     }
 
@@ -195,14 +240,14 @@ export function createQuorumApp(): {
     const cleanTags = normalizeTags(tags);
     const player: PlayerProfile = {
       id: createId('player'),
-      name: name.trim(),
+      name: nameCheck.value,
       role: String(role).trim() || 'Specialist',
       seniority: String(seniority).trim() || undefined,
       tags: cleanTags,
       description: String(description).trim(),
       adapterId: adapter?.id ?? 'adapter_manual_relay',
       model: (typeof model === 'string' && model.trim()) || adapter?.defaultModel || 'human-relay',
-      reasoningLevel: (reasoningLevel as ReasoningLevel) || 'auto',
+      reasoningLevel: reasoningLevel ?? 'auto',
       permissions: {
         canReadWorkspace: permissions?.canReadWorkspace ?? true,
         canProposeEdits: permissions?.canProposeEdits ?? false,
@@ -392,11 +437,29 @@ export function createQuorumApp(): {
     }
 
     const patch = req.body as Partial<Room>;
-    if (typeof patch.title === 'string' && patch.title.trim()) room.title = patch.title.trim();
+    if (patch.mode !== undefined) {
+      if (!isCollaborationMode(patch.mode)) {
+        res.status(400).json({ error: 'Invalid collaboration mode.' });
+        return;
+      }
+      room.mode = patch.mode;
+    }
+    if (typeof patch.title === 'string' && patch.title.trim()) {
+      if (!isWithinMaxLength(patch.title.trim(), MAX_TITLE_LENGTH)) {
+        res.status(400).json({ error: `Room title exceeds maximum length (${MAX_TITLE_LENGTH} characters).` });
+        return;
+      }
+      room.title = patch.title.trim();
+    }
     if (typeof patch.description === 'string') room.description = patch.description;
-    if (typeof patch.mode === 'string') room.mode = patch.mode as CollaborationMode;
     if (patch.customWorkflowId !== undefined) room.customWorkflowId = patch.customWorkflowId || undefined;
-    if (typeof patch.sharedContext === 'string') room.sharedContext = patch.sharedContext;
+    if (typeof patch.sharedContext === 'string') {
+      if (!isWithinMaxLength(patch.sharedContext, MAX_TEXT_LENGTH)) {
+        res.status(400).json({ error: `sharedContext exceeds maximum length (${MAX_TEXT_LENGTH} characters).` });
+        return;
+      }
+      room.sharedContext = patch.sharedContext;
+    }
     if (Array.isArray(patch.attachedWorkspaceFiles)) {
       room.attachedWorkspaceFiles = patch.attachedWorkspaceFiles.filter(
         (f): f is string => typeof f === 'string'
@@ -430,17 +493,20 @@ export function createQuorumApp(): {
   app.post('/api/v1/rooms/:roomId/messages', async (req, res) => {
     try {
       const { content, mentionedAgentIds, autoRun, stepOnly } = req.body as {
-        content?: string;
+        content?: unknown;
         mentionedAgentIds?: string[];
         autoRun?: boolean;
         stepOnly?: boolean;
       };
-      if (!content || !content.trim()) {
-        res.status(400).json({ error: 'Message content is required.' });
+      const contentCheck = asNonEmptyString(content, 'Message content', MAX_TEXT_LENGTH);
+      if (!contentCheck.ok) {
+        res.status(400).json({ error: contentCheck.error });
         return;
       }
-      const result = await dispatchHumanPrompt(req.params.roomId, content, {
-        mentionedAgentIds,
+      const result = await dispatchHumanPrompt(req.params.roomId, contentCheck.value, {
+        mentionedAgentIds: Array.isArray(mentionedAgentIds)
+          ? mentionedAgentIds.filter((id): id is string => typeof id === 'string')
+          : undefined,
         autoRun,
         stepOnly,
       });
@@ -501,7 +567,9 @@ export function createQuorumApp(): {
       }
       if (normalizedAction !== 'clear') {
         void runRoomQueue(room.id, { singleStep: normalizedAction === 'step' }).catch(
-          () => undefined
+          (err: unknown) => {
+            console.error(`[Quorum] runRoomQueue failed for room ${room.id}:`, err);
+          }
         );
       }
       res.json({ room });
@@ -515,14 +583,15 @@ export function createQuorumApp(): {
   app.post('/api/v1/rooms/:roomId/conduct/relay', async (req, res) => {
     try {
       const { content, continueQueue } = req.body as {
-        content?: string;
+        content?: unknown;
         continueQueue?: boolean;
       };
-      if (!content || !content.trim()) {
-        res.status(400).json({ error: 'Relayed response content is required.' });
+      const contentCheck = asNonEmptyString(content, 'Relayed response content', MAX_TEXT_LENGTH);
+      if (!contentCheck.ok) {
+        res.status(400).json({ error: contentCheck.error });
         return;
       }
-      const result = await submitManualRelay(req.params.roomId, content, {
+      const result = await submitManualRelay(req.params.roomId, contentCheck.value, {
         continueQueue: Boolean(continueQueue),
       });
       res.json(result);
@@ -639,17 +708,31 @@ export function createQuorumApp(): {
   app.post('/api/v1/artifacts', (req, res) => {
     const store = loadStore();
     const { roomId, title, type = 'decision_brief', language = 'markdown', content, authorName = 'You (Conductor)', authorRole = 'Conductor', targetWorkspacePath } = req.body as Partial<Artifact>;
-    if (!roomId || !title || !content) {
-      res.status(400).json({ error: 'roomId, title, and content are required.' });
+    if (typeof roomId !== 'string' || !roomId.trim()) {
+      res.status(400).json({ error: 'roomId is required.' });
+      return;
+    }
+    if (!store.rooms.some((r) => r.id === roomId)) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+    const titleCheck = asNonEmptyString(title, 'Artifact title', MAX_TITLE_LENGTH);
+    if (!titleCheck.ok) {
+      res.status(400).json({ error: titleCheck.error });
+      return;
+    }
+    const contentCheck = asNonEmptyString(content, 'Artifact content', MAX_TEXT_LENGTH);
+    if (!contentCheck.ok) {
+      res.status(400).json({ error: contentCheck.error });
       return;
     }
     const artifact: Artifact = {
       id: createId('art'),
       roomId,
-      title: title.trim(),
+      title: titleCheck.value,
       type,
       language,
-      content,
+      content: contentCheck.value,
       authorName,
       authorRole,
       version: 1,
@@ -665,13 +748,14 @@ export function createQuorumApp(): {
   app.post('/api/v1/workflows', (req, res) => {
     const store = loadStore();
     const { name, description = '', steps = [] } = req.body as Partial<WorkflowDefinition>;
-    if (!name || !name.trim()) {
-      res.status(400).json({ error: 'Workflow name is required.' });
+    const nameCheck = asNonEmptyString(name, 'Workflow name', MAX_TITLE_LENGTH);
+    if (!nameCheck.ok) {
+      res.status(400).json({ error: nameCheck.error });
       return;
     }
     const workflow: WorkflowDefinition = {
       id: createId('wf'),
-      name: name.trim(),
+      name: nameCheck.value,
       description: String(description).trim(),
       steps: Array.isArray(steps) ? steps : [],
       createdAt: new Date().toISOString(),
@@ -1185,6 +1269,37 @@ export function createQuorumApp(): {
     res.json({ roomId: room.id, roomTitle: room.title, agentCards: cards });
   });
 
+  // Global JSON error handler for /api/v1/* (e.g., malformed JSON or oversized bodies)
+  app.use(
+    '/api/v1',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const status =
+        typeof (err as { status?: number })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      const errType = (err as { type?: string })?.type;
+      if (errType === 'entity.parse.failed') {
+        res.status(400).json({ error: 'Malformed JSON request body.' });
+        return;
+      }
+      if (errType === 'entity.too.large') {
+        res.status(413).json({ error: 'Request body exceeds maximum allowed size.' });
+        return;
+      }
+      if (status >= 400 && status < 500) {
+        res.status(status).json({ error: 'Invalid request.' });
+        return;
+      }
+      console.error('[Quorum] Unhandled API error:', err);
+      res.status(500).json({ error: 'Internal server error.' });
+    }
+  );
+
   return { app, daemon };
 }
 
@@ -1217,15 +1332,28 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, HOST, () => {
-    void daemon.publishDaemon(app, HOST, PORT).then(() => {
-      const info = daemon.getPublicInfo();
-      console.log(
-        `Quorum local-first daemon listening on http://${info.host}:${info.port}${
-          info.socketPath ? ` (IPC: ${info.socketPath})` : ''
-        }`
-      );
-    });
+  const server = app.listen(PORT, HOST, () => {
+    void daemon
+      .publishDaemon(app, HOST, PORT)
+      .then(() => {
+        const info = daemon.getPublicInfo();
+        console.log(
+          `Quorum local-first daemon listening on http://${info.host}:${info.port}${
+            info.socketPath ? ` (IPC: ${info.socketPath})` : ''
+          }`
+        );
+      })
+      .catch((err: unknown) => {
+        console.error('[Quorum] Failed to publish daemon manifest/socket:', err);
+        server.close();
+        process.exit(1);
+      });
+  });
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`[Quorum] Server listen error on ${HOST}:${PORT}:`, err.message);
+    daemon.close();
+    process.exit(1);
   });
 }
 

@@ -4,6 +4,8 @@ import type {
   ProviderAdapterConfig,
   Room,
 } from '../../src/shared/types.ts';
+import { validateOllamaBaseUrl } from '../secrets.ts';
+import { createTimeoutAbortSignal, readLineStream } from './httpStream.ts';
 import {
   buildPortableRelayPacket,
   buildSystemPrompt,
@@ -19,17 +21,13 @@ import type {
 
 /**
  * Only reads OLLAMA_BASE_URL from the trusted local server environment
- * (never fetches arbitrary user-supplied URLs from browser requests).
+ * and enforces the shared loopback-first SSRF policy.
  */
 function getTrustedOllamaBaseUrl(): string | null {
   const envUrl = process.env.OLLAMA_BASE_URL?.trim();
   if (!envUrl) return null;
   try {
-    const parsed = new URL(envUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.origin;
+    return validateOllamaBaseUrl(envUrl) || null;
   } catch {
     return null;
   }
@@ -71,42 +69,34 @@ export const ollamaAdapter: ProviderAdapter = {
     const model = input.agent.model || input.config.defaultModel || 'llama3.2';
     callbacks.onStatus?.(`Streaming via Ollama (${model})`);
 
-    const res = await fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      redirect: 'error',
-      signal,
-      body: JSON.stringify({
-        model,
-        stream: true,
-        messages: [
-          { role: 'system', content: buildSystemPrompt(input) },
-          { role: 'user', content: buildTurnPrompt(input) },
-        ],
-      }),
-    });
-
-    if (!res.ok || !res.body) {
-      throw new Error(`Ollama server returned HTTP ${res.status}. Verify that model "${model}" is pulled locally.`);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    const timeout = createTimeoutAbortSignal(signal);
     let fullText = '';
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+    try {
+      const res = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        redirect: 'error',
+        signal: timeout.signal,
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages: [
+            { role: 'system', content: buildSystemPrompt(input) },
+            { role: 'user', content: buildTurnPrompt(input) },
+          ],
+        }),
+      });
 
-      for (const line of lines) {
+      if (!res.ok || !res.body) {
+        throw new Error(`Ollama server returned HTTP ${res.status}. Verify that model "${model}" is pulled locally.`);
+      }
+
+      await readLineStream(res.body, timeout.signal, (line) => {
         const trimmed = line.trim();
-        if (!trimmed) continue;
+        if (!trimmed) return;
         try {
           const parsed = JSON.parse(trimmed) as {
             message?: { content?: string };
@@ -127,7 +117,9 @@ export const ollamaAdapter: ProviderAdapter = {
         } catch {
           // Ignore partial NDJSON fragments
         }
-      }
+      });
+    } finally {
+      timeout.cleanup();
     }
 
     return {
