@@ -408,59 +408,56 @@ export class QuorumDaemonSecurity {
     const projectManifestPath = getDaemonManifestPath();
     const projectSocketPath = getDaemonSocketPath();
 
+    // Fail closed before creating/modifying any socket or manifest if another live daemon owns this data dir.
+    ensurePrivateDir(projectDataDir);
+    if (fs.existsSync(projectManifestPath)) {
+      let existingOwnerPid: number | null = null;
+      try {
+        const existing = JSON.parse(
+          fs.readFileSync(projectManifestPath, 'utf-8')
+        ) as Partial<DaemonManifest>;
+        if (existing.pid && existing.pid !== process.pid && isPidAlive(existing.pid)) {
+          existingOwnerPid = existing.pid;
+        }
+      } catch {
+        // Corrupt or unreadable manifest — safe to replace below.
+      }
+      if (existingOwnerPid !== null) {
+        throw new Error(
+          `Another Quorum daemon (PID ${existingOwnerPid}) already owns ${projectDataDir}.`
+        );
+      }
+    }
+
     // 1. Optional POSIX Unix Domain Socket (0600 inside 0700 dir) for zero-TCP local CLI/IDE communication
     if (process.platform !== 'win32' && process.env.QUORUM_IPC_SOCKET !== 'false') {
       try {
-        // Enforce 0700 on parent directory before creating the socket so other local users cannot traverse it
-        ensurePrivateDir(projectDataDir);
-        let socketOccupiedByLivePid = false;
         if (fs.existsSync(projectSocketPath)) {
-          try {
-            if (fs.existsSync(projectManifestPath)) {
-              const existing = JSON.parse(
-                fs.readFileSync(projectManifestPath, 'utf-8')
-              ) as Partial<DaemonManifest>;
-              if (
-                existing.pid &&
-                existing.pid !== process.pid &&
-                existing.socketPath === projectSocketPath &&
-                isPidAlive(existing.pid)
-              ) {
-                socketOccupiedByLivePid = true;
-              }
+          fs.unlinkSync(projectSocketPath);
+        }
+        const server = http.createServer(app);
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(projectSocketPath, () => {
+            try {
+              fs.chmodSync(projectSocketPath, 0o600);
+            } catch {
+              // Best-effort permission tightening
             }
-          } catch {
-            // Unreadable stale manifest — treat socket as stale
-          }
-          if (!socketOccupiedByLivePid) {
-            fs.unlinkSync(projectSocketPath);
-          }
-        }
-        if (!socketOccupiedByLivePid) {
-          const server = http.createServer(app);
-          await new Promise<void>((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(projectSocketPath, () => {
-              try {
-                fs.chmodSync(projectSocketPath, 0o600);
-              } catch {
-                // Best-effort permission tightening
-              }
-              resolve();
-            });
+            resolve();
           });
-          this.ipcServer = server;
-          this.socketPath = projectSocketPath;
-        } else {
-          this.socketPath = null;
-        }
+        });
+        this.ipcServer = server;
+        this.socketPath = projectSocketPath;
       } catch {
         this.socketPath = null;
       }
     }
 
     // 2. Write atomic 0600 discovery manifests for CLI & IDE auto-discovery
-    const clientHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+    const rawClientHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+    const unbracketed = rawClientHost.replace(/^\[|\]$/g, '');
+    const clientHost = unbracketed.includes(':') ? `[${unbracketed}]` : unbracketed;
     const manifest: DaemonManifest = {
       version: QUORUM_VERSION,
       pid: process.pid,

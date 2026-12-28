@@ -221,6 +221,69 @@ describe('P0 daemon security boundary (bind, Host/Origin, IPv6, SSE URL, QUORUM_
       else process.env.QUORUM_DISABLE_HOME_MANIFEST = prevDisableHome;
     }
   });
+
+  it('refuses to clobber a live daemon manifest and produces valid bracketed IPv6 baseUrl', async () => {
+    const dataDir = makeTempDir('quorum-p0-owner-');
+    const prevDataDir = process.env.QUORUM_DATA_DIR;
+    const prevDisableHome = process.env.QUORUM_DISABLE_HOME_MANIFEST;
+    const prevIpc = process.env.QUORUM_IPC_SOCKET;
+    process.env.QUORUM_DATA_DIR = dataDir;
+    process.env.QUORUM_DISABLE_HOME_MANIFEST = 'true';
+    process.env.QUORUM_IPC_SOCKET = 'false';
+
+    try {
+      const manifestPath = path.join(dataDir, 'daemon.json');
+
+      // 1. Simulate a live daemon owner (use parent PID, which is guaranteed alive & !== process.pid)
+      const ownerPid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : 1;
+      const originalManifest = {
+        version: '0.1.0',
+        pid: ownerPid,
+        host: '127.0.0.1',
+        port: 3001,
+        baseUrl: 'http://127.0.0.1:3001',
+        socketPath: path.join(dataDir, 'quorum.sock'),
+        token: 'owner-token',
+        startedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(manifestPath, JSON.stringify(originalManifest, null, 2), { mode: 0o600 });
+
+      const intruder = new QuorumDaemonSecurity();
+      const app = express();
+      await assert.rejects(
+        () => intruder.publishDaemon(app, '127.0.0.1', 3002),
+        /already owns/i
+      );
+      intruder.close();
+
+      // Original owner manifest must remain intact and untouched
+      assert.ok(fs.existsSync(manifestPath));
+      const afterManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      assert.equal(afterManifest.pid, ownerPid);
+      assert.equal(afterManifest.port, 3001);
+
+      // 2. Replace with a stale manifest and bind to ::1 — baseUrl must be bracketed & URL-parseable
+      fs.unlinkSync(manifestPath);
+      const ipv6Daemon = new QuorumDaemonSecurity();
+      try {
+        await ipv6Daemon.publishDaemon(app, '::1', 3456);
+        const written = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+        assert.equal(written.baseUrl, 'http://[::1]:3456');
+        const parsed = new URL(written.baseUrl);
+        assert.equal(parsed.hostname, '[::1]');
+        assert.equal(parsed.port, '3456');
+      } finally {
+        ipv6Daemon.close();
+      }
+    } finally {
+      if (prevDataDir === undefined) delete process.env.QUORUM_DATA_DIR;
+      else process.env.QUORUM_DATA_DIR = prevDataDir;
+      if (prevDisableHome === undefined) delete process.env.QUORUM_DISABLE_HOME_MANIFEST;
+      else process.env.QUORUM_DISABLE_HOME_MANIFEST = prevDisableHome;
+      if (prevIpc === undefined) delete process.env.QUORUM_IPC_SOCKET;
+      else process.env.QUORUM_IPC_SOCKET = prevIpc;
+    }
+  });
 });
 
 describe('P0 child-process security (env allowlist, arg validation, Windows cmd guard, CLI limits)', () => {

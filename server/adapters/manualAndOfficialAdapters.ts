@@ -918,8 +918,11 @@ export function checkNativeCliAuthStatus(
     child.stderr.setEncoding('utf-8');
     const appendOutput = (d: string) => {
       if (settled || outputBytes >= maxAuthOutputBytes) return;
-      outputBytes += Buffer.byteLength(d, 'utf-8');
-      output += d.slice(0, maxAuthOutputBytes);
+      const remaining = maxAuthOutputBytes - outputBytes;
+      const buf = Buffer.from(d, 'utf-8');
+      const slice = buf.subarray(0, remaining);
+      outputBytes += slice.length;
+      output += slice.toString('utf-8');
     };
     child.stdout.on('data', appendOutput);
     child.stderr.on('data', appendOutput);
