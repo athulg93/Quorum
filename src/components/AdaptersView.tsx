@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, LogIn, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Check, Laptop, LogIn, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ProviderAdapterConfig } from '../shared/types';
 
 interface AdaptersViewProps {
@@ -22,6 +22,13 @@ function isDirectApiAdapter(ad: ProviderAdapterConfig): boolean {
   );
 }
 
+function clientPlatformLabel(): string {
+  const platform = navigator.platform.toLowerCase();
+  if (platform.includes('win')) return 'Windows';
+  if (platform.includes('mac')) return 'macOS';
+  return 'Linux';
+}
+
 export function AdaptersView({
   adapters,
   onUpdateAdapter,
@@ -39,6 +46,9 @@ export function AdaptersView({
   const localRuntimeAdapters = adapters.filter(
     (a) => a.runtimeType !== 'manual_relay' && !isDirectApiAdapter(a)
   );
+  const manualRelay = adapters.find((a) => a.runtimeType === 'manual_relay');
+  const firstSetupTarget =
+    localRuntimeAdapters.find((a) => a.status !== 'ready') ?? directApiAdapters[0];
 
   const statusMeta = (status: ProviderAdapterConfig['status']) => {
     switch (status) {
@@ -142,6 +152,48 @@ export function AdaptersView({
 
       <div className="flex-1 overflow-y-auto p-6">
         <div className="max-w-5xl space-y-7">
+          <section className="rounded-xl border border-blue-200 bg-blue-50/50 p-5">
+            <div className="flex items-start justify-between gap-5 flex-wrap">
+              <div className="flex items-start gap-3">
+                <Laptop className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+                <div className="space-y-2">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Start simply, then connect live runtimes when needed
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed max-w-2xl">
+                      Manual Relay works without API keys or local CLIs. Existing {clientPlatformLabel()} CLIs can be detected and connected later without changing your rooms or workflows.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    <div className="rounded-md bg-white border border-blue-100 px-3 py-2">
+                      <div className="font-semibold text-slate-900">1 · Create a player</div>
+                      <div className="text-slate-500 mt-0.5">Keep {manualRelay?.name ?? 'Manual Relay'} as the default.</div>
+                    </div>
+                    <div className="rounded-md bg-white border border-blue-100 px-3 py-2">
+                      <div className="font-semibold text-slate-900">2 · Run a room</div>
+                      <div className="text-slate-500 mt-0.5">Copy prompts and submit relay responses.</div>
+                    </div>
+                    <div className="rounded-md bg-white border border-blue-100 px-3 py-2">
+                      <div className="font-semibold text-slate-900">3 · Connect live runtimes</div>
+                      <div className="text-slate-500 mt-0.5">Install only the vendors you want.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              {firstSetupTarget && (
+                <button
+                  type="button"
+                  onClick={() => onOpenConnectModal(firstSetupTarget.id)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  <span>View {clientPlatformLabel()} setup</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </section>
+
           {/* Direct Cloud APIs Section */}
           <section className="space-y-3">
             <div>

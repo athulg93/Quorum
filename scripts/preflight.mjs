@@ -17,8 +17,17 @@ function log(line = '') {
 
 function checkNodeVersion() {
   const major = Number(process.versions.node.split('.')[0] || 0);
-  const ok = major >= 22;
-  return { ok, version: process.version };
+  return { ok: major >= 22, version: process.version };
+}
+
+function nodeInstallHint() {
+  if (process.platform === 'win32') {
+    return 'Install Node.js 22+ with winget: winget install --id OpenJS.NodeJS.LTS -e, or use https://nodejs.org/';
+  }
+  if (process.platform === 'darwin') {
+    return 'Install Node.js 22+ with Homebrew (`brew install node`), nvm (`nvm install 22`), or https://nodejs.org/';
+  }
+  return 'Install Node.js 22+ with your package manager or nvm (`nvm install 22`), then re-run setup: https://nodejs.org/';
 }
 
 function isFile(filePath) {
@@ -27,6 +36,24 @@ function isFile(filePath) {
   } catch {
     return false;
   }
+}
+
+function secureEnvFile(envPath) {
+  if (process.platform !== 'win32') {
+    fs.chmodSync(envPath, 0o600);
+  }
+}
+
+function initializeEnv(envPath, envExamplePath) {
+  if (!fs.existsSync(envPath) && fs.existsSync(envExamplePath)) {
+    fs.copyFileSync(envExamplePath, envPath, fs.constants.COPYFILE_EXCL);
+    secureEnvFile(envPath);
+    return true;
+  }
+  if (fs.existsSync(envPath) && process.platform !== 'win32') {
+    secureEnvFile(envPath);
+  }
+  return false;
 }
 
 function detectBinary(binaryName) {
@@ -61,7 +88,7 @@ function detectBinary(binaryName) {
           if (d.isDirectory() && /^OpenAI\.Codex_/i.test(d.name)) pkgNames.add(d.name);
         }
       } catch {
-        // WindowsApps restricts directory listing
+        // WindowsApps restricts directory listing.
       }
       try {
         const regOut = execFileSync(
@@ -80,7 +107,7 @@ function detectBinary(binaryName) {
           if (/^OpenAI\.Codex_/i.test(pkg)) pkgNames.add(pkg);
         }
       } catch {
-        // Ignore
+        // Ignore registry lookup failures.
       }
       for (const d of Array.from(pkgNames).sort().reverse()) {
         extra.push(path.join(wa, d, 'app', 'resources', 'codex.exe'));
@@ -107,7 +134,7 @@ function detectBinary(binaryName) {
           }
         }
       } catch {
-        // Ignore
+        // Ignore missing WinGet package locations.
       }
     } else if (binaryName === 'ollama') {
       extra.push(path.join(localAppData, 'Programs', 'Ollama', 'ollama.exe'));
@@ -120,25 +147,61 @@ function detectBinary(binaryName) {
   return null;
 }
 
+function runtimeInstallHint(binaryName) {
+  const hints = {
+    codex: {
+      win32: 'npm i -g @openai/codex',
+      darwin: 'npm i -g @openai/codex',
+      linux: 'npm i -g @openai/codex',
+    },
+    claude: {
+      win32: 'winget install Anthropic.ClaudeCode',
+      darwin: 'brew install --cask claude-code',
+      linux: 'See https://docs.anthropic.com/en/docs/claude-code/setup',
+    },
+    agy: {
+      win32: 'irm https://antigravity.google/cli/install.ps1 | iex',
+      darwin: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      linux: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    },
+    ollama: {
+      win32: 'See https://ollama.com/download/windows',
+      darwin: 'brew install --cask ollama',
+      linux: 'curl -fsSL https://ollama.com/install.sh | sh',
+    },
+  };
+  return hints[binaryName]?.[process.platform] ?? hints[binaryName]?.linux ?? 'See official vendor documentation.';
+}
+
+function installDependencies() {
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const hasLock = fs.existsSync(path.join(repoRoot, 'package-lock.json'));
+  const npmArgs = hasLock ? ['ci'] : ['install'];
+  log(`Installing Quorum dependencies with npm ${npmArgs[0]}...`);
+  const res = spawnSync(npmCmd, npmArgs, { cwd: repoRoot, stdio: 'inherit' });
+  return res.status === 0 && fs.existsSync(path.join(repoRoot, 'node_modules'));
+}
+
 function main() {
   const nodeCheck = checkNodeVersion();
+  if (!nodeCheck.ok) {
+    console.error(`\nNode.js 22+ is required. Current version: ${nodeCheck.version}.`);
+    console.error(nodeInstallHint());
+    process.exit(1);
+  }
+
   const nodeModulesDir = path.join(repoRoot, 'node_modules');
   const envPath = path.join(repoRoot, '.env');
   const envExamplePath = path.join(repoRoot, '.env.example');
 
   let hasDeps = fs.existsSync(nodeModulesDir);
-  if (!hasDeps && autoInstall) {
-    log('Installing npm dependencies...');
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const res = spawnSync(npmCmd, ['install'], { cwd: repoRoot, stdio: 'inherit' });
-    hasDeps = res.status === 0 && fs.existsSync(nodeModulesDir);
+  if ((!hasDeps || autoInstall) && !installDependencies()) {
+    console.error('\nDependency installation failed. Check npm output, then re-run setup.');
+    process.exit(1);
   }
+  hasDeps = fs.existsSync(nodeModulesDir);
 
-  if (!fs.existsSync(envPath) && fs.existsSync(envExamplePath) && autoInstall) {
-    fs.copyFileSync(envExamplePath, envPath);
-    log('Created .env from .env.example');
-  }
-
+  const createdEnv = autoInstall ? initializeEnv(envPath, envExamplePath) : false;
   const hasEnv = fs.existsSync(envPath);
   const envContent = hasEnv ? fs.readFileSync(envPath, 'utf-8') : '';
   const hasKey = (name) => {
@@ -150,40 +213,40 @@ function main() {
 
   log('Quorum Environment Preflight');
   log('────────────────────────────');
-  log(`  [${nodeCheck.ok ? 'OK' : 'WARN'}] Node.js ${nodeCheck.version} (22+ recommended)`);
-  log(
-    `  [${hasDeps ? 'OK' : 'MISSING'}] node_modules ${
-      hasDeps ? 'installed' : '(run: npm install)'
-    }`
-  );
+  log(`  [OK] Node.js ${nodeCheck.version}`);
+  log(`  [${hasDeps ? 'OK' : 'MISSING'}] node_modules`);
   log(
     `  [${hasEnv ? 'OK' : 'INFO'}] .env ${
-      hasEnv ? 'present' : '(optional — Manual Relay works without it)'
+      createdEnv ? '(created with private permissions where supported)' : hasEnv ? 'present' : '(optional — Manual Relay works without it)'
     }`
   );
 
   log('');
   log('Optional AI Runtimes & API Keys:');
   const runtimes = [
-    { name: 'OpenAI Codex CLI (codex)', bin: 'codex', hint: 'npm i -g @openai/codex && codex login' },
-    { name: 'Google Antigravity CLI (agy)', bin: 'agy', hint: 'irm https://antigravity.google/cli/install.ps1 | iex' },
-    { name: 'Anthropic Claude Code (claude)', bin: 'claude', hint: 'winget install Anthropic.ClaudeCode && claude auth login' },
-    { name: 'Ollama Local (ollama)', bin: 'ollama', hint: 'https://ollama.com' },
+    { name: 'OpenAI Codex CLI (codex)', bin: 'codex' },
+    { name: 'Google Antigravity CLI (agy)', bin: 'agy' },
+    { name: 'Anthropic Claude Code (claude)', bin: 'claude' },
+    { name: 'Ollama Local (ollama)', bin: 'ollama' },
   ];
 
-  for (const rt of runtimes) {
-    const found = detectBinary(rt.bin);
-    log(`  [${found ? 'OK' : '--'}] ${rt.name}: ${found ?? `not found (optional — ${rt.hint})`}`);
+  for (const runtime of runtimes) {
+    const found = detectBinary(runtime.bin);
+    log(
+      `  [${found ? 'OK' : '--'}] ${runtime.name}: ${
+        found ?? `not found (optional — ${runtimeInstallHint(runtime.bin)})`
+      }`
+    );
   }
 
   for (const key of ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OLLAMA_BASE_URL']) {
     log(`  [${hasKey(key) ? 'OK' : '--'}] ${key}`);
   }
 
-  if (!hasDeps) {
-    console.error('\nMissing node_modules. Run `npm install` (or `node scripts/preflight.mjs --install`).');
-    process.exit(1);
-  }
+  log('');
+  log('Ready for Manual Relay with no provider CLI or API key.');
+  log('Start Quorum with: npm run dev');
+  log('Then open: http://127.0.0.1:3000');
 }
 
 main();

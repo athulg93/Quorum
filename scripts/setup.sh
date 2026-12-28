@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SKIP_CLI_INSTALL=0
+WITH_CLIS=0
 NO_START=0
 for arg in "$@"; do
   case "$arg" in
-    --skip-cli-install) SKIP_CLI_INSTALL=1 ;;
+    --with-clis) WITH_CLIS=1 ;;
+    --skip-cli-install) WITH_CLIS=0 ;;
     --no-start) NO_START=1 ;;
+    *)
+      echo "[ERROR] Unknown option: $arg"
+      echo "Usage: bash ./scripts/setup.sh [--no-start] [--with-clis]"
+      exit 1
+      ;;
   esac
 done
 
@@ -17,104 +23,95 @@ cd "$REPO_ROOT"
 export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 
 echo ""
-echo "Quorum One-Command Setup & Launcher"
-echo "==================================="
+echo "Quorum Lean Setup"
+echo "================="
 
-# 1. Ensure Node.js 22+ is installed
-NEED_NODE=1
-if command -v node >/dev/null 2>&1; then
-  NODE_VER="$(node -v | sed 's/^v//')"
-  NODE_MAJOR="${NODE_VER%%.*}"
-  if [ "${NODE_MAJOR:-0}" -ge 22 ]; then
-    echo "[OK] Node.js v$NODE_VER detected."
-    NEED_NODE=0
-  else
-    echo "[WARN] Node.js v$NODE_VER is older than v22."
-  fi
-else
-  echo "[MISSING] Node.js 22+ not found."
+if ! command -v node >/dev/null 2>&1; then
+  echo "[ERROR] Node.js 22+ is required but was not found."
+  case "$(uname -s)" in
+    Darwin)
+      echo "Install with Homebrew: brew install node"
+      echo "Or use nvm: nvm install 22"
+      ;;
+    Linux)
+      echo "Install with your distribution package manager or nvm: nvm install 22"
+      ;;
+  esac
+  echo "Official downloads: https://nodejs.org/"
+  exit 1
 fi
 
-if [ "$NEED_NODE" -eq 1 ]; then
-  if command -v brew >/dev/null 2>&1; then
-    echo "Installing Node.js via Homebrew..."
-    brew install node
-  else
-    echo "[ERROR] Please install Node.js 22+ (https://nodejs.org or nvm) and re-run ./scripts/setup.sh"
-    exit 1
-  fi
+NODE_VER="$(node -v | sed 's/^v//')"
+NODE_MAJOR="${NODE_VER%%.*}"
+if [ "${NODE_MAJOR:-0}" -lt 22 ]; then
+  echo "[ERROR] Node.js 22+ is required; found v$NODE_VER."
+  echo "Upgrade with nvm: nvm install 22 && nvm use 22"
+  echo "Official downloads: https://nodejs.org/"
+  exit 1
 fi
 
-# 2. Check & install AI CLIs (Claude Code, OpenAI Codex, Antigravity agy)
-if [ "$SKIP_CLI_INSTALL" -eq 0 ]; then
+echo "[OK] Node.js v$NODE_VER detected."
+
+if ! command -v npm >/dev/null 2>&1; then
+  echo "[ERROR] npm was not found. Install npm with Node.js 22+ and re-run setup."
+  exit 1
+fi
+
+node "$REPO_ROOT/scripts/preflight.mjs" --install
+
+if [ "$WITH_CLIS" -eq 1 ]; then
   echo ""
-  echo "Checking AI CLIs (Claude Code, OpenAI Codex, Antigravity)..."
+  echo "Optional provider CLI installation requested. Existing CLIs are preserved."
 
   if command -v claude >/dev/null 2>&1; then
     echo "[OK] Claude Code CLI: $(command -v claude)"
   else
-    echo "[MISSING] Claude Code CLI — downloading & installing..."
+    echo "[INSTALL] Claude Code CLI"
     if curl -fsSL https://claude.ai/install.sh | bash; then
       echo "[OK] Installed Claude Code CLI."
     else
-      echo "[WARN] Could not auto-install Claude Code CLI (you can still use Manual Relay or install later)."
+      echo "[WARN] Claude Code CLI installation failed. Manual Relay remains available."
     fi
   fi
 
   if command -v codex >/dev/null 2>&1; then
     echo "[OK] OpenAI Codex CLI: $(command -v codex)"
   else
-    echo "[MISSING] OpenAI Codex CLI — downloading & installing..."
+    echo "[INSTALL] OpenAI Codex CLI"
     if npm install -g @openai/codex; then
       echo "[OK] Installed OpenAI Codex CLI."
     else
-      echo "[WARN] Could not auto-install OpenAI Codex CLI (you can still use Manual Relay or install later)."
+      echo "[WARN] OpenAI Codex installation failed. Manual Relay remains available."
     fi
   fi
 
   if command -v agy >/dev/null 2>&1; then
     echo "[OK] Antigravity CLI (agy): $(command -v agy)"
   else
-    echo "[MISSING] Antigravity CLI (agy) — downloading & installing..."
+    echo "[INSTALL] Antigravity CLI (agy)"
     if curl -fsSL https://antigravity.google/cli/install.sh | bash; then
       echo "[OK] Installed Antigravity CLI."
     else
-      echo "[WARN] Could not auto-install Antigravity CLI (you can still use Manual Relay or install later)."
+      echo "[WARN] Antigravity CLI installation failed. Manual Relay remains available."
     fi
   fi
-fi
 
-# 3. Install Quorum dependencies
-echo ""
-if [ ! -d "$REPO_ROOT/node_modules" ]; then
-  echo "Installing Quorum product dependencies..."
-  if [ -f "$REPO_ROOT/package-lock.json" ]; then
-    npm ci
+  if command -v ollama >/dev/null 2>&1; then
+    echo "[OK] Ollama: $(command -v ollama)"
   else
-    npm install
+    echo "[INFO] Ollama is not installed; install it explicitly from https://ollama.com/download."
   fi
 else
-  echo "[OK] Quorum dependencies (node_modules) already installed."
+  echo ""
+  echo "Optional provider CLIs were not installed."
+  echo "Manual Relay is ready with zero vendor credentials."
+  echo "Install CLIs later with: bash ./scripts/setup.sh --no-start --with-clis"
 fi
-
-# 4. Initialize .env from .env.example if missing
-if [ ! -f "$REPO_ROOT/.env" ] && [ -f "$REPO_ROOT/.env.example" ]; then
-  cp "$REPO_ROOT/.env.example" "$REPO_ROOT/.env"
-  echo "[OK] Created .env from .env.example."
-fi
-
-# 5. Summary preflight check
-echo ""
-node "$REPO_ROOT/scripts/preflight.mjs"
-
-echo ""
-echo "Tip: To sign into installed CLIs anytime, run:"
-echo "  claude auth login   |   codex login   |   agy login"
-echo "(Or click 'Launch Terminal Sign-In' inside Quorum -> Vendors & Models.)"
 
 if [ "$NO_START" -eq 1 ]; then
   echo ""
-  echo "Setup complete! Start Quorum anytime with: npm run dev"
+  echo "Setup complete. Start Quorum with: npm run dev"
+  echo "Open: http://127.0.0.1:3000"
   exit 0
 fi
 
