@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -12,6 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import type { ProviderAdapterConfig, Room } from '../shared/types';
+import {
+  clientPlatformLabel,
+  detectClientPlatform,
+  type ClientPlatform,
+} from '../shared/clientPlatform';
 
 interface VendorConnectModalProps {
   isOpen: boolean;
@@ -42,15 +47,6 @@ function isDirectApiAdapter(ad: ProviderAdapterConfig): boolean {
   );
 }
 
-type ClientPlatform = 'windows' | 'macos' | 'linux';
-
-function detectClientPlatform(): ClientPlatform {
-  const platform = navigator.platform.toLowerCase();
-  if (platform.includes('win')) return 'windows';
-  if (platform.includes('mac')) return 'macos';
-  return 'linux';
-}
-
 function getInstallCommand(adapter: ProviderAdapterConfig, platform: ClientPlatform): string | null {
   switch (adapter.runtimeType) {
     case 'codex_acp':
@@ -72,12 +68,6 @@ function getInstallCommand(adapter: ProviderAdapterConfig, platform: ClientPlatf
     default:
       return null;
   }
-}
-
-function platformLabel(platform: ClientPlatform): string {
-  if (platform === 'windows') return 'Windows';
-  if (platform === 'macos') return 'macOS';
-  return 'Linux';
 }
 
 export function VendorConnectModal({
@@ -104,6 +94,7 @@ export function VendorConnectModal({
   const [accountLabel, setAccountLabel] = useState('');
   const [secretInput, setSecretInput] = useState('');
   const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
+  const copyResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [busyMode, setBusyMode] = useState<'native' | 'relay' | 'login' | 'secret' | 'disconnect' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [assignedAgentId, setAssignedAgentId] = useState<string | null>(null);
@@ -115,11 +106,20 @@ export function VendorConnectModal({
     }
   }, [isOpen, initialAdapterId]);
 
+  useEffect(() => {
+    return () => {
+      if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
+    };
+  }, []);
+
   const selected =
     selectableVendors.find((a) => a.id === selectedId) ?? selectableVendors[0] ?? null;
 
   const clientPlatform = detectClientPlatform();
   const installCommand = selected ? getInstallCommand(selected, clientPlatform) : null;
+  const officialDocsUrl = selected?.officialDocsUrl?.match(/^https?:\/\//i)
+    ? selected.officialDocsUrl
+    : null;
 
   useEffect(() => {
     if (selected) {
@@ -138,7 +138,11 @@ export function VendorConnectModal({
     try {
       await navigator.clipboard.writeText(command);
       setCopiedCommand(command);
-      setTimeout(() => setCopiedCommand((current) => (current === command ? null : current)), 1600);
+      if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = setTimeout(() => {
+        setCopiedCommand((current) => (current === command ? null : current));
+        copyResetTimer.current = null;
+      }, 1600);
     } catch {
       setFeedback('Clipboard access is unavailable. Select and copy the command manually.');
     }
@@ -314,9 +318,9 @@ export function VendorConnectModal({
                   {selected.description}
                 </p>
               </div>
-              {selected.officialDocsUrl && (
+              {officialDocsUrl && (
                 <a
-                  href={selected.officialDocsUrl}
+                  href={officialDocsUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0"
@@ -378,7 +382,7 @@ export function VendorConnectModal({
                   <div className="flex items-center gap-2">
                     <Laptop className="w-4 h-4 text-blue-700" />
                     <h3 className="font-display text-sm font-semibold text-slate-900">
-                      {platformLabel(clientPlatform)} onboarding checklist
+                      {clientPlatformLabel(clientPlatform)} onboarding checklist
                     </h3>
                   </div>
                   <span className="text-[11px] text-slate-500">Install only what you use</span>
@@ -400,15 +404,17 @@ export function VendorConnectModal({
                             <span>{copiedCommand === installCommand ? 'Copied' : 'Copy'}</span>
                           </button>
                         </div>
-                      ) : (
+                      ) : officialDocsUrl ? (
                         <a
-                          href={selected.officialDocsUrl}
+                          href={officialDocsUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-800 font-medium"
                         >
                           Open the official download page <ExternalLink className="w-3 h-3" />
                         </a>
+                      ) : (
+                        <span className="text-slate-500">Install from the provider’s official documentation.</span>
                       )}
                     </div>
                   </li>

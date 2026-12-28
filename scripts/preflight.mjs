@@ -156,8 +156,8 @@ function runtimeInstallHint(binaryName) {
     },
     claude: {
       win32: 'winget install Anthropic.ClaudeCode',
-      darwin: 'brew install --cask claude-code',
-      linux: 'See https://docs.anthropic.com/en/docs/claude-code/setup',
+      darwin: 'curl -fsSL https://claude.ai/install.sh | bash',
+      linux: 'curl -fsSL https://claude.ai/install.sh | bash',
     },
     agy: {
       win32: 'irm https://antigravity.google/cli/install.ps1 | iex',
@@ -195,11 +195,15 @@ function main() {
   const envExamplePath = path.join(repoRoot, '.env.example');
 
   let hasDeps = fs.existsSync(nodeModulesDir);
-  if ((!hasDeps || autoInstall) && !installDependencies()) {
+  if (!hasDeps && autoInstall && !installDependencies()) {
     console.error('\nDependency installation failed. Check npm output, then re-run setup.');
     process.exit(1);
   }
   hasDeps = fs.existsSync(nodeModulesDir);
+  if (!hasDeps) {
+    console.error('\nMissing node_modules. Run `node scripts/preflight.mjs --install` or the platform setup script.');
+    process.exit(1);
+  }
 
   const createdEnv = autoInstall ? initializeEnv(envPath, envExamplePath) : false;
   const hasEnv = fs.existsSync(envPath);

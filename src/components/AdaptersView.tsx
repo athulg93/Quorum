@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowRight, Check, Laptop, LogIn, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ProviderAdapterConfig } from '../shared/types';
+import { clientPlatformLabel } from '../shared/clientPlatform';
 
 interface AdaptersViewProps {
   adapters: ProviderAdapterConfig[];
@@ -20,13 +21,6 @@ function isDirectApiAdapter(ad: ProviderAdapterConfig): boolean {
     ad.runtimeType === 'anthropic_api' ||
     ad.runtimeType === 'gemini_sdk'
   );
-}
-
-function clientPlatformLabel(): string {
-  const platform = navigator.platform.toLowerCase();
-  if (platform.includes('win')) return 'Windows';
-  if (platform.includes('mac')) return 'macOS';
-  return 'Linux';
 }
 
 export function AdaptersView({
