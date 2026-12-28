@@ -32,6 +32,7 @@ export function WorkflowsView({
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [attachedNotice, setAttachedNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const selected = workflows.find((w) => w.id === selectedId) ?? workflows[0] ?? null;
 
@@ -100,6 +101,7 @@ export function WorkflowsView({
   const handleSave = async () => {
     if (!nameDraft.trim()) return;
     setSaving(true);
+    setActionError(null);
     try {
       if (creating || !selected) {
         const created = await onCreateWorkflow({
@@ -116,6 +118,8 @@ export function WorkflowsView({
           steps: stepsDraft,
         });
       }
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save workflow.');
     } finally {
       setSaving(false);
     }
@@ -172,6 +176,11 @@ export function WorkflowsView({
         {/* Right step editor */}
         <div className="flex-1 overflow-y-auto p-6">
           <div className="max-w-3xl space-y-6">
+            {actionError && (
+              <div className="px-3 py-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-md">
+                {actionError}
+              </div>
+            )}
             <div className="flex items-start justify-between gap-4 flex-wrap">
               <div>
                 <h2 className="font-display text-lg font-semibold text-slate-900">
@@ -186,9 +195,14 @@ export function WorkflowsView({
                   <button
                     type="button"
                     onClick={async () => {
-                      await onAttachWorkflowToRoom(activeRoom.id, selected.id);
-                      setAttachedNotice(`Attached to ${activeRoom.title}`);
-                      setTimeout(() => setAttachedNotice(null), 2500);
+                      try {
+                        await onAttachWorkflowToRoom(activeRoom.id, selected.id);
+                        setAttachedNotice(`Attached to ${activeRoom.title}`);
+                        setTimeout(() => setAttachedNotice(null), 2500);
+                        setActionError(null);
+                      } catch (err: unknown) {
+                        setActionError(err instanceof Error ? err.message : 'Unable to attach workflow.');
+                      }
                     }}
                     className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                   >
@@ -199,9 +213,14 @@ export function WorkflowsView({
                   <button
                     type="button"
                     onClick={async () => {
-                      await onDeleteWorkflow(selected.id);
-                      const next = workflows.find((w) => w.id !== selected.id);
-                      if (next) selectWorkflow(next);
+                      try {
+                        await onDeleteWorkflow(selected.id);
+                        const next = workflows.find((w) => w.id !== selected.id);
+                        if (next) selectWorkflow(next);
+                        setActionError(null);
+                      } catch (err: unknown) {
+                        setActionError(err instanceof Error ? err.message : 'Unable to delete workflow.');
+                      }
                     }}
                     className="p-1.5 text-slate-400 hover:text-red-600 rounded-md hover:bg-red-50 cursor-pointer"
                     title="Delete workflow"

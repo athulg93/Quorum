@@ -37,9 +37,13 @@ export interface DaemonInfo {
 let memorySessionToken: string | null = null;
 let pendingTokenPromise: Promise<string> | null = null;
 
+const pathSegment = (value: string) => encodeURIComponent(value);
+
 async function ensureSessionToken(forceRefresh = false): Promise<string> {
   if (memorySessionToken && !forceRefresh) return memorySessionToken;
-  if (pendingTokenPromise && !forceRefresh) return pendingTokenPromise;
+  if (pendingTokenPromise) return pendingTokenPromise;
+
+  if (forceRefresh) memorySessionToken = null;
 
   pendingTokenPromise = (async () => {
     const res = await fetch('/api/v1/session', {
@@ -71,8 +75,10 @@ async function requestJson<T>(url: string, init?: RequestInit, allowRetry = true
   });
 
   if (res.status === 401 && allowRetry) {
-    memorySessionToken = null;
-    await ensureSessionToken(true);
+    if (memorySessionToken === token) {
+      memorySessionToken = null;
+    }
+    await ensureSessionToken();
     return requestJson<T>(url, init, false);
   }
 
@@ -128,13 +134,13 @@ export const api = {
       >
     > & { syncToRooms?: boolean }
   ) =>
-    requestJson<{ player: PlayerProfile }>(`/api/v1/players/${playerId}`, {
+    requestJson<{ player: PlayerProfile }>(`/api/v1/players/${pathSegment(playerId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
 
   deletePlayer: (playerId: string) =>
-    requestJson<{ ok: boolean }>(`/api/v1/players/${playerId}`, { method: 'DELETE' }),
+    requestJson<{ ok: boolean }>(`/api/v1/players/${pathSegment(playerId)}`, { method: 'DELETE' }),
 
   createRoom: (payload: {
     title: string;
@@ -161,10 +167,10 @@ export const api = {
         | 'turnQueue'
       >
     >
-  ) => requestJson<{ room: Room }>(`/api/v1/rooms/${roomId}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  ) => requestJson<{ room: Room }>(`/api/v1/rooms/${pathSegment(roomId)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
 
   deleteRoom: (roomId: string) =>
-    requestJson<{ ok: boolean }>(`/api/v1/rooms/${roomId}`, { method: 'DELETE' }),
+    requestJson<{ ok: boolean }>(`/api/v1/rooms/${pathSegment(roomId)}`, { method: 'DELETE' }),
 
   sendHumanMessage: (
     roomId: string,
@@ -175,7 +181,7 @@ export const api = {
       stepOnly?: boolean;
     }
   ) =>
-    requestJson<{ room: Room; plannedTurns: QueuedTurn[] }>(`/api/v1/rooms/${roomId}/messages`, {
+    requestJson<{ room: Room; plannedTurns: QueuedTurn[] }>(`/api/v1/rooms/${pathSegment(roomId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -184,25 +190,25 @@ export const api = {
     roomId: string,
     payload: { agentId: string; directive?: string; handoffFromMessageId?: string }
   ) =>
-    requestJson<{ room: Room }>(`/api/v1/rooms/${roomId}/conduct/prompt-agent`, {
+    requestJson<{ room: Room }>(`/api/v1/rooms/${pathSegment(roomId)}/conduct/prompt-agent`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   conductQueue: (roomId: string, action: 'step' | 'run' | 'clear') =>
-    requestJson<{ room: Room }>(`/api/v1/rooms/${roomId}/conduct/queue`, {
+    requestJson<{ room: Room }>(`/api/v1/rooms/${pathSegment(roomId)}/conduct/queue`, {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
 
   submitRelay: (roomId: string, payload: { content: string; continueQueue?: boolean }) =>
-    requestJson<{ room: Room }>(`/api/v1/rooms/${roomId}/conduct/relay`, {
+    requestJson<{ room: Room }>(`/api/v1/rooms/${pathSegment(roomId)}/conduct/relay`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   interruptRoom: (roomId: string) =>
-    requestJson<{ room: Room }>(`/api/v1/rooms/${roomId}/interrupt`, { method: 'POST' }),
+    requestJson<{ room: Room }>(`/api/v1/rooms/${pathSegment(roomId)}/interrupt`, { method: 'POST' }),
 
   resolveApproval: (
     approvalId: string,
@@ -213,12 +219,12 @@ export const api = {
     }
   ) =>
     requestJson<{ approval: ApprovalRequest; room?: Room; workspaceFiles: WorkspaceFileEntry[] }>(
-      `/api/v1/approvals/${approvalId}/resolve`,
+      `/api/v1/approvals/${pathSegment(approvalId)}/resolve`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
   proposeArtifactToWorkspace: (artifactId: string, targetPath?: string) =>
-    requestJson<{ approval: ApprovalRequest }>(`/api/v1/artifacts/${artifactId}/propose-workspace`, {
+    requestJson<{ approval: ApprovalRequest }>(`/api/v1/artifacts/${pathSegment(artifactId)}/propose-workspace`, {
       method: 'POST',
       body: JSON.stringify({ targetPath }),
     }),
@@ -236,25 +242,25 @@ export const api = {
     }),
 
   updateWorkflow: (workflowId: string, patch: Partial<WorkflowDefinition>) =>
-    requestJson<{ workflow: WorkflowDefinition }>(`/api/v1/workflows/${workflowId}`, {
+    requestJson<{ workflow: WorkflowDefinition }>(`/api/v1/workflows/${pathSegment(workflowId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
 
   deleteWorkflow: (workflowId: string) =>
-    requestJson<{ ok: boolean }>(`/api/v1/workflows/${workflowId}`, { method: 'DELETE' }),
+    requestJson<{ ok: boolean }>(`/api/v1/workflows/${pathSegment(workflowId)}`, { method: 'DELETE' }),
 
   updateAdapter: (
     adapterId: string,
     patch: Partial<Pick<ProviderAdapterConfig, 'defaultModel' | 'cliCommand' | 'isEnabled' | 'availableModels'>>
   ) =>
-    requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${adapterId}`, {
+    requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${pathSegment(adapterId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
 
   checkAdapterHealth: (adapterId: string) =>
-    requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${adapterId}/health`, {
+    requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${pathSegment(adapterId)}/health`, {
       method: 'POST',
     }),
 
@@ -266,20 +272,20 @@ export const api = {
       adapter: ProviderAdapterConfig;
       binaryCheck?: { binaryName: string; detected: boolean; resolvedPath?: string };
       authStatus?: { checked: boolean; authenticated: boolean; detail?: string };
-    }>(`/api/v1/adapters/${adapterId}/connect`, {
+    }>(`/api/v1/adapters/${pathSegment(adapterId)}/connect`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   launchAdapterLogin: (adapterId: string) =>
     requestJson<{ launched: boolean; resolvedPath: string; command: string }>(
-      `/api/v1/adapters/${adapterId}/login`,
+      `/api/v1/adapters/${pathSegment(adapterId)}/login`,
       { method: 'POST' }
     ),
 
   refreshAdapterModels: (adapterId: string) =>
     requestJson<{ adapter: ProviderAdapterConfig }>(
-      `/api/v1/adapters/${adapterId}/models/refresh`,
+      `/api/v1/adapters/${pathSegment(adapterId)}/models/refresh`,
       { method: 'POST' }
     ),
 
@@ -292,7 +298,7 @@ export const api = {
   },
 
   disconnectAdapter: (adapterId: string) =>
-    requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${adapterId}/disconnect`, {
+    requestJson<{ adapter: ProviderAdapterConfig }>(`/api/v1/adapters/${pathSegment(adapterId)}/disconnect`, {
       method: 'POST',
     }),
 
@@ -333,6 +339,6 @@ export const api = {
 
   getA2ACards: (roomId: string) =>
     requestJson<{ roomId: string; roomTitle: string; agentCards: Record<string, unknown>[] }>(
-      `/api/v1/rooms/${roomId}/a2a-cards`
+      `/api/v1/rooms/${pathSegment(roomId)}/a2a-cards`
     ),
 };

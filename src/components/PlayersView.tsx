@@ -402,28 +402,34 @@ export function PlayersView({
   };
 
   const handleDuplicate = async (player: PlayerProfile) => {
-    const created = await onCreatePlayer({
-      name: `${player.name} (Copy)`,
-      role: player.role,
-      seniority: player.seniority,
-      tags: player.tags ?? [],
-      description: player.description,
-      adapterId: player.adapterId,
-      model: player.model,
-      permissions: { ...player.permissions },
-      isSupervisor: Boolean(player.isSupervisor),
-    });
-    selectPlayer(created);
-    setSavedNotice(`Duplicated as ${created.name}.`);
+    try {
+      const created = await onCreatePlayer({
+        name: `${player.name} (Copy)`,
+        role: player.role,
+        seniority: player.seniority,
+        tags: player.tags ?? [],
+        description: player.description,
+        adapterId: player.adapterId,
+        model: player.model,
+        permissions: { ...player.permissions },
+        isSupervisor: Boolean(player.isSupervisor),
+      });
+      selectPlayer(created);
+      setSavedNotice(`Duplicated as ${created.name}.`);
+      setError(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to duplicate player.');
+    }
   };
 
   const handleAssignRoom = async (player: PlayerProfile, roomId: string) => {
     const targetRoom = rooms.find((r) => r.id === roomId);
-    await onAssignPlayerToRoom(player, roomId);
-    setAssignMenuPlayerId(null);
-    if (targetRoom) {
-      setAssignedToast(`Assigned ${player.name} to "${targetRoom.title}"`);
-      setTimeout(() => setAssignedToast(null), 2600);
+    try {
+      await onAssignPlayerToRoom(player, roomId);
+      setSavedNotice(`Added ${player.name} to chat.`);
+      setError(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to assign player to chat.');
     }
   };
 

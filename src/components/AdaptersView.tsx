@@ -34,6 +34,7 @@ export function AdaptersView({
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [refreshingModelsId, setRefreshingModelsId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string>(adapters[0]?.id ?? '');
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const selected = adapters.find((a) => a.id === selectedId) ?? adapters[0];
   const directApiAdapters = adapters.filter((a) => isDirectApiAdapter(a));
@@ -112,7 +113,7 @@ export function AdaptersView({
           {isConnected && !isApi && (
             <button
               type="button"
-              onClick={() => void onDisconnectAdapter(ad.id)}
+              onClick={() => void runAction(() => onDisconnectAdapter(ad.id), 'Unable to disconnect adapter.')}
               className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-slate-500 hover:text-red-600 cursor-pointer"
               title="Sign out"
             >
@@ -122,6 +123,15 @@ export function AdaptersView({
         </div>
       </div>
     );
+  };
+
+  const runAction = async (action: () => Promise<void>, fallback: string) => {
+    setActionError(null);
+    try {
+      await action();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : fallback);
+    }
   };
 
   return (
@@ -146,6 +156,12 @@ export function AdaptersView({
 
       <div className="flex-1 overflow-y-auto p-6">
         <div className="max-w-5xl space-y-7">
+          {actionError && (
+            <div className="px-3 py-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-md">
+              {actionError}
+            </div>
+          )}
+
           <section className="rounded-xl border border-blue-200 bg-blue-50/50 p-5">
             <div className="flex items-start justify-between gap-5 flex-wrap">
               <div className="flex items-start gap-3">
@@ -287,7 +303,7 @@ export function AdaptersView({
                               e.stopPropagation();
                               setCheckingId(ad.id);
                               try {
-                                await onCheckHealth(ad.id);
+                                await runAction(() => onCheckHealth(ad.id), 'Unable to check adapter health.');
                               } finally {
                                 setCheckingId(null);
                               }
@@ -342,7 +358,7 @@ export function AdaptersView({
                       onClick={async () => {
                         setRefreshingModelsId(selected.id);
                         try {
-                          await onRefreshModels(selected.id);
+                          await runAction(() => onRefreshModels(selected.id), 'Unable to refresh models.');
                         } finally {
                           setRefreshingModelsId(null);
                         }
@@ -358,7 +374,10 @@ export function AdaptersView({
                   <select
                     value={selected.defaultModel}
                     onChange={(e) =>
-                      void onUpdateAdapter(selected.id, { defaultModel: e.target.value })
+                      void runAction(
+                        () => onUpdateAdapter(selected.id, { defaultModel: e.target.value }),
+                        'Unable to update adapter model.'
+                      )
                     }
                     className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
                   >
@@ -379,7 +398,10 @@ export function AdaptersView({
                       type="text"
                       value={selected.cliCommand}
                       onChange={(e) =>
-                        void onUpdateAdapter(selected.id, { cliCommand: e.target.value })
+                        void runAction(
+                          () => onUpdateAdapter(selected.id, { cliCommand: e.target.value }),
+                          'Unable to update adapter command.'
+                        )
                       }
                       className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
                     />

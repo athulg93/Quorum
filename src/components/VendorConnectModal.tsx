@@ -174,6 +174,8 @@ export function VendorConnectModal({
       } else {
         setFeedback(`Connected ${selected.name} session.`);
       }
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : `Unable to connect ${selected.name}.`);
     } finally {
       setBusyMode(null);
     }

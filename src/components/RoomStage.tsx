@@ -214,6 +214,7 @@ export function RoomStage({
   const [relayPacketExpanded, setRelayPacketExpanded] = useState(false);
   const [copiedRelay, setCopiedRelay] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -224,7 +225,9 @@ export function RoomStage({
     setSeatPopoverId(null);
     setAskNextOpen(false);
     setHandoffSourceMsgId(null);
-  }, [room.id, room.sharedContext]);
+    setRelayReply('');
+    setActionError(null);
+  }, [room.id]);
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -283,13 +286,14 @@ export function RoomStage({
   }, [selectedTargetIds, composerText, room.agents]);
 
   const handleSend = async (overrideAutoRun?: boolean) => {
-    const text = composerText.trim();
+    const draft = composerText;
+    const text = draft.trim();
     if (!text) return;
     const targets = effectiveTargetIds;
     const autoRun = overrideAutoRun !== undefined ? overrideAutoRun : true;
     const stepOnly = pacing === 'step' && room.mode !== 'manual_conductor';
-    setComposerText('');
     setBusyAction(true);
+    setActionError(null);
     try {
       await onSendMessage({
         content: text,
@@ -297,6 +301,9 @@ export function RoomStage({
         autoRun,
         stepOnly,
       });
+      setComposerText((current) => (current === draft ? '' : current));
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to send message.');
     } finally {
       setBusyAction(false);
     }
@@ -541,6 +548,21 @@ export function RoomStage({
         </div>
       </article>
     );
+  };
+
+  const handleRelaySubmit = async (continueQueue: boolean) => {
+    const draft = relayReply;
+    if (!draft.trim()) return;
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      await onSubmitRelay(draft, continueQueue);
+      setRelayReply((current) => (current === draft ? '' : current));
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to submit relay response.');
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   return (
@@ -1010,12 +1032,8 @@ export function RoomStage({
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  disabled={!relayReply.trim()}
-                  onClick={async () => {
-                    const reply = relayReply;
-                    setRelayReply('');
-                    await onSubmitRelay(reply, false);
-                  }}
+                  disabled={!relayReply.trim() || busyAction}
+                  onClick={() => void handleRelaySubmit(false)}
                   className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 rounded-md cursor-pointer"
                 >
                   Submit Turn
@@ -1023,12 +1041,8 @@ export function RoomStage({
                 {room.turnQueue.length > 0 && (
                   <button
                     type="button"
-                    disabled={!relayReply.trim()}
-                    onClick={async () => {
-                      const reply = relayReply;
-                      setRelayReply('');
-                      await onSubmitRelay(reply, true);
-                    }}
+                    disabled={!relayReply.trim() || busyAction}
+                    onClick={() => void handleRelaySubmit(true)}
                     className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md cursor-pointer"
                   >
                     Submit & Continue Queue ({room.turnQueue.length})
@@ -1491,6 +1505,12 @@ export function RoomStage({
               }
               className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
             />
+
+            {actionError && (
+              <div className="px-3 py-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-md">
+                {actionError}
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-3">
               <span className="text-[11px] text-slate-500 truncate">

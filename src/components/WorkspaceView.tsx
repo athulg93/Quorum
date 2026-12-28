@@ -21,6 +21,7 @@ export function WorkspaceView({
   const [search, setSearch] = useState('');
   const [selectedPath, setSelectedPath] = useState<string>(files[0]?.path ?? '');
   const [content, setContent] = useState('');
+  const [savedContent, setSavedContent] = useState('');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
@@ -32,11 +33,21 @@ export function WorkspaceView({
     f.path.toLowerCase().includes(search.trim().toLowerCase())
   );
 
+  const isDirty = Boolean(selectedPath && content !== savedContent);
+
   useEffect(() => {
-    if (!selectedPath && files.length > 0) {
-      setSelectedPath(files[0].path);
+    if (files.length === 0) {
+      setSelectedPath('');
+      setContent('');
+      setSavedContent('');
       return;
     }
+    if (!selectedPath || !files.some((file) => file.path === selectedPath)) {
+      setSelectedPath(files[0].path);
+    }
+  }, [files, selectedPath]);
+
+  useEffect(() => {
     if (!selectedPath) return;
     let cancelled = false;
     setLoading(true);
@@ -44,7 +55,10 @@ export function WorkspaceView({
     api
       .getWorkspaceFile(selectedPath)
       .then((res) => {
-        if (!cancelled) setContent(res.file.content);
+        if (!cancelled) {
+          setContent(res.file.content);
+          setSavedContent(res.file.content);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to read file.');
@@ -55,7 +69,7 @@ export function WorkspaceView({
     return () => {
       cancelled = true;
     };
-  }, [selectedPath, files]);
+  }, [selectedPath]);
 
   const handleSave = async () => {
     if (!selectedPath) return;
@@ -64,6 +78,7 @@ export function WorkspaceView({
     try {
       const res = await api.saveWorkspaceFile(selectedPath, content);
       onFilesUpdated(res.files);
+      setSavedContent(content);
       setSavedFlag(true);
       setTimeout(() => setSavedFlag(false), 1800);
     } catch (err: unknown) {
@@ -83,6 +98,7 @@ export function WorkspaceView({
       onFilesUpdated(res.files);
       setSelectedPath(res.file.path);
       setContent(res.file.content);
+      setSavedContent(res.file.content);
       setNewFilePath('');
       setCreatingFile(false);
     } catch (err: unknown) {
@@ -97,6 +113,7 @@ export function WorkspaceView({
       onFilesUpdated(res.files);
       setSelectedPath(res.files[0]?.path ?? '');
       setContent('');
+      setSavedContent('');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to delete file.');
     }
@@ -212,6 +229,7 @@ export function WorkspaceView({
                   <div className="font-mono text-sm font-medium text-slate-900 truncate">
                     {selectedPath}
                   </div>
+                  {isDirty && <div className="text-[11px] text-amber-700">Unsaved changes</div>}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   {activeRoom && (

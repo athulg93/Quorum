@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 interface MarkdownContentProps {
@@ -51,12 +51,21 @@ function renderInline(text: string): React.ReactNode[] {
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (resetTimer.current) clearTimeout(resetTimer.current);
+  }, []);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (resetTimer.current) clearTimeout(resetTimer.current);
+      resetTimer.current = setTimeout(() => {
+        setCopied(false);
+        resetTimer.current = null;
+      }, 1600);
     } catch {
       // Clipboard unavailable
     }
@@ -86,15 +95,16 @@ export function MarkdownContent({ content }: MarkdownContentProps) {
   if (!content) return null;
 
   // Split by fenced code blocks first
-  const segments = content.split(/(```[a-zA-Z0-9_-]*\n[\s\S]*?```)/g);
+  const segments = content.split(/(```[a-zA-Z0-9_-]*\n[\s\S]*?(?:```|$))/g);
 
   return (
     <div className="space-y-2.5 text-[15px] leading-[1.6] text-slate-700 max-w-[70ch]">
       {segments.map((seg, segIdx) => {
-        if (seg.startsWith('```') && seg.endsWith('```')) {
+        if (seg.startsWith('```')) {
           const firstNewline = seg.indexOf('\n');
           const language = seg.slice(3, firstNewline).trim();
-          const code = seg.slice(firstNewline + 1, -3).replace(/\n$/, '');
+          const closed = seg.endsWith('```');
+          const code = seg.slice(firstNewline + 1, closed ? -3 : undefined).replace(/\n$/, '');
           return <CodeBlock key={segIdx} language={language} code={code} />;
         }
 

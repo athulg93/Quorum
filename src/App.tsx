@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Blocks,
   BookOpen,
@@ -61,6 +61,9 @@ export default function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('participants');
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [usageReport, setUsageReport] = useState<UsageReport | null>(null);
+  const stateRefreshSeq = useRef(0);
+  const usageRefreshSeq = useRef(0);
+  const activeRoomIdRef = useRef<string | null>(null);
 
   const isFocusMode = section === 'rooms' && !leftSidebarOpen && !inspectorOpen;
 
@@ -108,17 +111,24 @@ export default function App() {
   }>({ open: false, agent: null });
 
   const refreshState = useCallback(async () => {
+    const requestId = ++stateRefreshSeq.current;
     try {
       const next = await api.getState();
+      if (requestId !== stateRefreshSeq.current) return false;
       setState(next);
+      setBannerError(null);
       setActiveRoomId((prev) => {
         if (prev && next.rooms.some((r) => r.id === prev)) return prev;
         return next.rooms[0]?.id ?? null;
       });
+      return true;
     } catch (err: unknown) {
-      setBannerError(err instanceof Error ? err.message : 'Unable to reach local Quorum server.');
+      if (requestId === stateRefreshSeq.current) {
+        setBannerError(err instanceof Error ? err.message : 'Unable to reach local Quorum server.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (requestId === stateRefreshSeq.current) setLoading(false);
     }
   }, []);
 
@@ -130,10 +140,15 @@ export default function App() {
     if (!state) return null;
     return state.rooms.find((r) => r.id === activeRoomId) ?? state.rooms[0] ?? null;
   }, [state, activeRoomId]);
+  activeRoomIdRef.current = activeRoom?.id ?? null;
 
   const refreshUsage = useCallback(async (roomId?: string, forceRefresh = false) => {
+    const requestId = ++usageRefreshSeq.current;
+    const targetRoomId = roomId ?? activeRoomIdRef.current;
     try {
       const report = await api.getUsageReport(roomId, forceRefresh);
+      if (requestId !== usageRefreshSeq.current) return;
+      if (targetRoomId && activeRoomIdRef.current !== targetRoomId) return;
       setUsageReport(report);
     } catch {
       // Non-fatal usage polling error
@@ -141,8 +156,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setUsageReport(null);
     if (activeRoom?.id) {
       void refreshUsage(activeRoom.id);
+    } else {
+      usageRefreshSeq.current += 1;
     }
   }, [activeRoom?.id, refreshUsage]);
 
@@ -181,8 +199,10 @@ export default function App() {
         es.onopen = () => {
           retryAttempt = 0;
           if (hasConnectedOnce) {
-            void refreshState();
-            void refreshUsage(roomId);
+            if (!cancelled) {
+              void refreshState();
+              void refreshUsage(roomId);
+            }
           }
           hasConnectedOnce = true;
         };
@@ -418,10 +438,36 @@ export default function App() {
     );
   }, [state, roomSearch]);
 
-  if (loading || !state) {
+  if (loading) {
     return (
       <div className="h-screen w-screen flex items-center justify-center bg-white text-slate-600 text-sm">
         Loading local Quorum workspace...
+      </div>
+    );
+  }
+
+  if (!state) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-white p-6">
+        <div className="max-w-md text-center space-y-4">
+          <h1 className="font-display text-lg font-semibold text-slate-900">
+            Unable to load Quorum
+          </h1>
+          <p className="text-sm text-slate-600">
+            {bannerError || 'The local Quorum server did not respond.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              setBannerError(null);
+              void refreshState();
+            }}
+            className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
+          >
+            Retry connection
+          </button>
+        </div>
       </div>
     );
   }
@@ -550,8 +596,12 @@ export default function App() {
                         type="button"
                         onClick={async (e) => {
                           e.stopPropagation();
-                          await api.deleteRoom(room.id);
-                          await refreshState();
+                          try {
+                            await api.deleteRoom(room.id);
+                            await refreshState();
+                          } catch (err: unknown) {
+                            setBannerError(err instanceof Error ? err.message : 'Unable to delete chat.');
+                          }
                         }}
                         className="opacity-0 group-hover:opacity-100 p-0.5 text-slate-400 hover:text-red-600 transition-opacity cursor-pointer"
                         title="Delete chat"
@@ -678,10 +728,14 @@ export default function App() {
                 type="button"
                 onClick={async () => {
                   setSettingsMenuOpen(false);
-                  const fresh = await api.resetDemo();
-                  setState(fresh);
-                  setActiveRoomId(fresh.rooms[0]?.id ?? null);
-                  setSection('rooms');
+                  try {
+                    const fresh = await api.resetDemo();
+                    setState(fresh);
+                    setActiveRoomId(fresh.rooms[0]?.id ?? null);
+                    setSection('rooms');
+                  } catch (err: unknown) {
+                    setBannerError(err instanceof Error ? err.message : 'Unable to reset starter data.');
+                  }
                 }}
                 className="w-full text-left px-3 py-2 text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 transition-colors cursor-pointer border-t border-slate-100"
               >
@@ -779,6 +833,7 @@ export default function App() {
                     setBannerError(
                       err instanceof Error ? err.message : 'Unable to dispatch message.'
                     );
+                    throw err;
                   }
                 }}
                 onPromptAgent={async (payload) => {
@@ -805,11 +860,16 @@ export default function App() {
                     setBannerError(
                       err instanceof Error ? err.message : 'Unable to submit relay response.'
                     );
+                    throw err;
                   }
                 }}
                 onInterrupt={async () => {
-                  await api.interruptRoom(activeRoom.id);
-                  await refreshState();
+                  try {
+                    await api.interruptRoom(activeRoom.id);
+                    await refreshState();
+                  } catch (err: unknown) {
+                    setBannerError(err instanceof Error ? err.message : 'Unable to interrupt chat.');
+                  }
                 }}
                 onResolveApproval={async (approvalId, decision, note, resumeQueue) => {
                   try {
@@ -820,9 +880,7 @@ export default function App() {
                     });
                     await refreshState();
                   } catch (err: unknown) {
-                    setBannerError(
-                      err instanceof Error ? err.message : 'Unable to resolve approval.'
-                    );
+                    setBannerError(err instanceof Error ? err.message : 'Unable to resolve approval.');
                   }
                 }}
               />
@@ -854,16 +912,24 @@ export default function App() {
                     setVendorModal({ open: true, adapterId: adapterId ?? 'adapter_openai_api' })
                   }
                   onProposeWorkspaceWrite={async (artifact: Artifact, targetPath: string) => {
-                    await api.proposeArtifactToWorkspace(artifact.id, targetPath);
-                    await refreshState();
+                    try {
+                      await api.proposeArtifactToWorkspace(artifact.id, targetPath);
+                      await refreshState();
+                    } catch (err: unknown) {
+                      setBannerError(err instanceof Error ? err.message : 'Unable to propose workspace write.');
+                    }
                   }}
                   onResolveApproval={async (approvalId, decision, note, resumeQueue) => {
-                    await api.resolveApproval(approvalId, {
-                      decision,
-                      decisionNote: note,
-                      resumeQueue,
-                    });
-                    await refreshState();
+                    try {
+                      await api.resolveApproval(approvalId, {
+                        decision,
+                        decisionNote: note,
+                        resumeQueue,
+                      });
+                      await refreshState();
+                    } catch (err: unknown) {
+                      setBannerError(err instanceof Error ? err.message : 'Unable to resolve approval.');
+                    }
                   }}
                 />
               )}

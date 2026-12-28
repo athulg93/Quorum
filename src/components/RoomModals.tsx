@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Plus, Search, UserPlus, X } from 'lucide-react';
 import {
   BUILT_IN_ROLES,
@@ -77,9 +77,15 @@ export function NewRoomModal({
   const [playerSearch, setPlayerSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     if (preselectedPlayerIds && preselectedPlayerIds.length > 0) {
       setSelectedPlayerIds(preselectedPlayerIds);
     } else if (players.length >= 2) {
@@ -91,6 +97,15 @@ export function NewRoomModal({
     }
     setError(null);
   }, [isOpen, preselectedPlayerIds, players]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const validIds = new Set(players.map((player) => player.id));
+    setSelectedPlayerIds((current) => {
+      const next = current.filter((id) => validIds.has(id));
+      return next.length === current.length ? current : next;
+    });
+  }, [isOpen, players]);
 
   if (!isOpen) return null;
 
@@ -452,6 +467,7 @@ export function AssignPlayersModal({
 }: AssignPlayersModalProps) {
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [assignError, setAssignError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -531,8 +547,11 @@ export function AssignPlayersModal({
                   disabled={busyId === player.id}
                   onClick={async () => {
                     setBusyId(player.id);
+                    setAssignError(null);
                     try {
                       await onAssignPlayer(player);
+                    } catch (err: unknown) {
+                      setAssignError(err instanceof Error ? err.message : 'Unable to assign player.');
                     } finally {
                       setBusyId(null);
                     }
@@ -553,6 +572,12 @@ export function AssignPlayersModal({
             );
           })}
         </div>
+
+        {assignError && (
+          <div className="px-5 py-2 text-xs text-red-700 bg-red-50 border-t border-red-200">
+            {assignError}
+          </div>
+        )}
 
         <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
           <button
