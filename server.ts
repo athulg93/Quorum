@@ -366,6 +366,15 @@ export function createQuorumApp(): {
       return;
     }
 
+    if (!isCollaborationMode(mode)) {
+      res.status(400).json({ error: 'Valid collaboration mode is required.' });
+      return;
+    }
+    if (!Array.isArray(agents) || agents.some((agent) => !agent || typeof agent !== 'object' || Array.isArray(agent))) {
+      res.status(400).json({ error: 'Agents must be an array of objects.' });
+      return;
+    }
+
     const now = new Date().toISOString();
     const normalizedAgents: AgentInstance[] = (agents as Partial<AgentInstance>[]).map(
       (ag, idx) => ({
