@@ -213,7 +213,7 @@ shasum -a 256 -c sha256sums.txt
 On Windows PowerShell:
 
 ```powershell
-Get-FileHash .\quorum-<version>\*.zip -Algorithm SHA256
+Get-FileHash .\quorum-<version>.tar.gz -Algorithm SHA256
 ```
 
 Compare the resulting digest with the matching entry in `sha256sums.txt`. Quorum RCs are local-first artifacts and are not presented as OS code-signed packages unless signing is explicitly added in a future release.
