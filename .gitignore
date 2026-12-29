@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 .quorum-data/
+dist-server/
+release/

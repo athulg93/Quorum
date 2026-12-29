@@ -10,6 +10,7 @@ import {
   getDaemonSocketPath,
   getQuorumDataDir,
 } from './dataPaths.ts';
+import { QUORUM_VERSION } from './version.ts';
 
 export interface DaemonManifest {
   version: string;
@@ -35,7 +36,6 @@ export interface PublicDaemonInfo {
   startedAt: string;
 }
 
-const QUORUM_VERSION = '0.1.0';
 const HOME_QUORUM_DIR = path.join(os.homedir(), '.quorum');
 const HOME_MANIFEST_PATH = path.join(HOME_QUORUM_DIR, 'daemon.json');
 

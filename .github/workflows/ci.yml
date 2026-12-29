@@ -35,6 +35,12 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Build server bundle
+        run: npm run build:server
+
+      - name: Smoke-test RC packaging
+        run: npm run release:rc
+
   e2e:
     runs-on: ubuntu-latest
     steps:

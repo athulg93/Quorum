@@ -57,6 +57,7 @@ import {
   tryReadWorkspaceFile,
   writeWorkspaceFile,
 } from './server/workspace.ts';
+import { QUORUM_VERSION } from './server/version.ts';
 import {
   asNonEmptyString,
   isCollaborationMode,
@@ -88,7 +89,7 @@ export function createQuorumApp(): {
 
   // Public liveness check (no sensitive metadata)
   app.get('/api/v1/health', (_req, res) => {
-    res.json({ ok: true, name: 'quorum', version: '0.1.0' });
+    res.json({ ok: true, name: 'quorum', version: QUORUM_VERSION });
   });
 
   // Strict same-origin in-memory web session bootstrap (never persisted to localStorage)

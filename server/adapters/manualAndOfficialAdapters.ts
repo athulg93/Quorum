@@ -25,6 +25,7 @@ import {
   type CliExecutionLimits,
 } from './cliSecurity.ts';
 import { ensureWorkspaceReady, getWorkspaceRoot } from '../workspace.ts';
+import { QUORUM_VERSION } from '../version.ts';
 import type {
   AdapterHealthResult,
   AdapterStreamCallbacks,
@@ -768,7 +769,7 @@ async function runAntigravityAcpNative(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'quorum', version: '0.1.0' },
+        clientInfo: { name: 'quorum', version: QUORUM_VERSION },
       },
     });
   });
