@@ -191,12 +191,32 @@ npm run preflight
 # Lean setup without starting the server
 bash ./scripts/setup.sh --no-start
 
-# Browser smoke suite (after @playwright/test is installed by the packaging track)
+# Browser smoke suite
 npx playwright install chromium
-npx playwright test
+npm run test:e2e
+
+# Production/RC browser smoke suite (build first)
+npm run build
+QUORUM_E2E_PRODUCTION=true npm run test:e2e
 ```
 
-The Playwright suite uses an isolated directory under the OS temp folder and a loopback-only test server. It does not modify the normal `.quorum-data` workspace.
+The Playwright suite uses an isolated directory under the OS temp folder and a loopback-only test server. It does not modify the normal `.quorum-data` workspace. In production mode, it exercises the built frontend instead of Vite middleware.
+
+### Release artifact verification
+
+Release candidates use versioned archives plus `sha256sums.txt`. Verify a downloaded archive on macOS/Linux before extracting it:
+
+```bash
+shasum -a 256 -c sha256sums.txt
+```
+
+On Windows PowerShell:
+
+```powershell
+Get-FileHash .\quorum-<version>\*.zip -Algorithm SHA256
+```
+
+Compare the resulting digest with the matching entry in `sha256sums.txt`. Quorum RCs are local-first artifacts and are not presented as OS code-signed packages unless signing is explicitly added in a future release.
 
 ---
 

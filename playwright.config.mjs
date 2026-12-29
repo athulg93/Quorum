@@ -35,7 +35,10 @@ export default defineConfig({
     url: `${baseURL}/api/v1/health`,
     reuseExistingServer: false,
     timeout: 60_000,
-    env: { QUORUM_E2E_PORT: port },
+    env: {
+      QUORUM_E2E_PORT: port,
+      QUORUM_E2E_PRODUCTION: process.env.QUORUM_E2E_PRODUCTION || 'false',
+    },
   },
   globalTeardown: './e2e/global-teardown.mjs',
 });
