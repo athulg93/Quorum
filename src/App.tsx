@@ -809,6 +809,9 @@ export default function App() {
                 artifacts={state.artifacts}
                 approvals={state.approvals}
                 workspaceFiles={state.workspaceFiles}
+                onWorkspaceFilesUpdated={(files) =>
+                  setState((prev) => (prev ? { ...prev, workspaceFiles: files } : prev))
+                }
                 leftSidebarOpen={leftSidebarOpen}
                 inspectorOpen={inspectorOpen}
                 isFocusMode={isFocusMode}

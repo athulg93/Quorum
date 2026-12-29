@@ -9,10 +9,12 @@ import {
   Copy,
   FileCode2,
   FileText,
+  FolderPlus,
   Maximize2,
   Minimize2,
   PanelLeft,
   PanelRight,
+  Paperclip,
   Play,
   Plus,
   Send,
@@ -21,9 +23,11 @@ import {
   SlidersHorizontal,
   Square,
   Trash2,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
+import { api } from '../api/client';
 import {
   COLLABORATION_MODES,
   REASONING_LEVEL_OPTIONS,
@@ -49,6 +53,7 @@ interface RoomStageProps {
   artifacts: Artifact[];
   approvals: ApprovalRequest[];
   workspaceFiles: WorkspaceFileEntry[];
+  onWorkspaceFilesUpdated?: (files: WorkspaceFileEntry[]) => void;
   leftSidebarOpen: boolean;
   inspectorOpen: boolean;
   isFocusMode: boolean;
@@ -179,6 +184,7 @@ export function RoomStage({
   artifacts,
   approvals,
   workspaceFiles,
+  onWorkspaceFilesUpdated,
   leftSidebarOpen,
   inspectorOpen,
   isFocusMode,
@@ -209,6 +215,9 @@ export function RoomStage({
   const [handoffNote, setHandoffNote] = useState('');
   const [seatPopoverId, setSeatPopoverId] = useState<string | null>(null);
   const [queueMenuOpen, setQueueMenuOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [importingFiles, setImportingFiles] = useState(false);
+  const [attachStatus, setAttachStatus] = useState<string | null>(null);
   const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
   const [relayReply, setRelayReply] = useState('');
   const [relayPacketExpanded, setRelayPacketExpanded] = useState(false);
@@ -218,16 +227,111 @@ export function RoomStage({
 
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setContextDraft(room.sharedContext);
     setSelectedTargetIds([]);
     setSeatPopoverId(null);
     setAskNextOpen(false);
+    setAttachMenuOpen(false);
+    setAttachStatus(null);
     setHandoffSourceMsgId(null);
     setRelayReply('');
     setActionError(null);
   }, [room.id]);
+
+  const handleToggleAttachedFile = async (filePath: string) => {
+    const active = room.attachedWorkspaceFiles.includes(filePath);
+    const next = active
+      ? room.attachedWorkspaceFiles.filter((p) => p !== filePath)
+      : [...room.attachedWorkspaceFiles, filePath];
+    await onUpdateRoom({ attachedWorkspaceFiles: next });
+  };
+
+  const handleImportLocalFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+
+    const MAX_FILE_BYTES = 256 * 1024;
+    const MAX_IMPORT_FILES = 40;
+    const IGNORED_SEGMENTS = new Set([
+      'node_modules',
+      '.git',
+      'dist',
+      'dist-server',
+      'release',
+      '.next',
+      '.quorum-data',
+    ]);
+
+    setImportingFiles(true);
+    setAttachMenuOpen(false);
+    setAttachStatus(null);
+    setActionError(null);
+
+    const attachedNow: string[] = [];
+    let skipped = 0;
+    let latestFiles: WorkspaceFileEntry[] | null = null;
+
+    try {
+      for (const file of Array.from(fileList)) {
+        if (attachedNow.length >= MAX_IMPORT_FILES) {
+          skipped += 1;
+          continue;
+        }
+        const rawPath = (
+          (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+        )
+          .replace(/\\/g, '/')
+          .replace(/^(\.\/|\/)+/, '');
+        const segments = rawPath.split('/').filter(Boolean);
+        if (
+          segments.length === 0 ||
+          segments.some((seg) => seg === '..' || IGNORED_SEGMENTS.has(seg)) ||
+          file.size > MAX_FILE_BYTES
+        ) {
+          skipped += 1;
+          continue;
+        }
+
+        const content = await file.text();
+        if (content.includes('\u0000')) {
+          skipped += 1;
+          continue;
+        }
+
+        const res = await api.saveWorkspaceFile(segments.join('/'), content);
+        latestFiles = res.files;
+        attachedNow.push(res.file.path);
+      }
+
+      if (latestFiles) {
+        onWorkspaceFilesUpdated?.(latestFiles);
+      }
+      if (attachedNow.length > 0) {
+        const merged = Array.from(new Set([...room.attachedWorkspaceFiles, ...attachedNow]));
+        await onUpdateRoom({ attachedWorkspaceFiles: merged });
+        setAttachStatus(
+          `Attached ${attachedNow.length} file${attachedNow.length === 1 ? '' : 's'}${
+            skipped > 0 ? ` (${skipped} skipped: ignored, binary, >256 KB, or over 40-file cap)` : ''
+          }.`
+        );
+      } else {
+        setActionError(
+          skipped > 0
+            ? `No eligible text files imported (${skipped} skipped: ignored folder, binary, or >256 KB).`
+            : 'No files selected.'
+        );
+      }
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to import local file(s).');
+    } finally {
+      setImportingFiles(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (folderInputRef.current) folderInputRef.current.value = '';
+    }
+  };
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -1455,6 +1559,7 @@ export function RoomStage({
                     disabled={isRunning}
                     onClick={() => {
                       setQueueMenuOpen(false);
+                      setAttachMenuOpen(false);
                       setAskNextOpen((p) => !p);
                     }}
                     className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
@@ -1472,6 +1577,7 @@ export function RoomStage({
                   type="button"
                   onClick={() => {
                     setAskNextOpen(false);
+                    setAttachMenuOpen(false);
                     setQueueMenuOpen((p) => !p);
                   }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-dashed border-slate-300 hover:border-slate-400 rounded-md transition-colors cursor-pointer whitespace-nowrap"
@@ -1481,6 +1587,120 @@ export function RoomStage({
                 </button>
               </div>
             </div>
+
+            {/* Hidden inputs for local file and folder import into workspace sandbox */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => void handleImportLocalFiles(e.target.files)}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+              onChange={(e) => void handleImportLocalFiles(e.target.files)}
+            />
+
+            {/* Popover: Attach files or folder */}
+            {attachMenuOpen && (
+              <div className="absolute left-0 sm:w-80 max-w-full bottom-full mb-2 bg-white border border-slate-200 rounded-lg shadow-lg p-2 space-y-2 z-30">
+                <div className="flex items-center justify-between px-1 pb-1 border-b border-slate-100">
+                  <span className="text-[11px] font-medium text-slate-600">
+                    Attach files or folder
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAttachMenuOpen(false)}
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label="Close attach menu"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={importingFiles}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md cursor-pointer disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Add file(s)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importingFiles}
+                    onClick={() => folderInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md cursor-pointer disabled:opacity-50"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Add folder</span>
+                  </button>
+                </div>
+
+                {workspaceFiles.length > 0 && (
+                  <div className="border-t border-slate-100 pt-1.5 space-y-1">
+                    <div className="px-1 text-[10px] font-medium uppercase tracking-wide text-slate-400">
+                      Workspace sandbox ({workspaceFiles.length})
+                    </div>
+                    <div className="max-h-40 overflow-y-auto space-y-0.5">
+                      {workspaceFiles.map((f) => {
+                        const active = room.attachedWorkspaceFiles.includes(f.path);
+                        return (
+                          <button
+                            key={f.path}
+                            type="button"
+                            onClick={() => void handleToggleAttachedFile(f.path)}
+                            className={`w-full text-left px-2 py-1 text-[11px] font-mono rounded flex items-center justify-between gap-2 cursor-pointer ${
+                              active
+                                ? 'bg-blue-50 text-blue-700'
+                                : 'text-slate-600 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="truncate">{f.path}</span>
+                            {active && <Check className="w-3 h-3 shrink-0 text-blue-600" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <p className="px-1 text-[10px] text-slate-400 leading-snug">
+                  Imports text files (max 256 KB each, 40/batch) into the sandbox workspace. Skips binary files, `.git`, and `node_modules`.
+                </p>
+              </div>
+            )}
+
+            {/* Removable attached file chips */}
+            {room.attachedWorkspaceFiles.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {room.attachedWorkspaceFiles.map((filePath) => (
+                  <span
+                    key={filePath}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono bg-blue-50 border border-blue-200 text-blue-800 rounded-md max-w-[220px]"
+                  >
+                    <FileText className="w-3 h-3 shrink-0 text-blue-500" />
+                    <span className="truncate" title={filePath}>
+                      {filePath}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleAttachedFile(filePath)}
+                      className="text-blue-400 hover:text-blue-700 cursor-pointer shrink-0"
+                      aria-label={`Remove ${filePath}`}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
 
             <textarea
               ref={composerRef}
@@ -1506,6 +1726,20 @@ export function RoomStage({
               className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
             />
 
+            {attachStatus && (
+              <div className="px-3 py-1.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md flex items-center justify-between gap-2">
+                <span>{attachStatus}</span>
+                <button
+                  type="button"
+                  onClick={() => setAttachStatus(null)}
+                  className="text-emerald-600 hover:text-emerald-900 cursor-pointer"
+                  aria-label="Dismiss attachment status"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {actionError && (
               <div className="px-3 py-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-md">
                 {actionError}
@@ -1513,11 +1747,36 @@ export function RoomStage({
             )}
 
             <div className="flex items-center justify-between gap-3">
-              <span className="text-[11px] text-slate-500 truncate">
-                {room.mode === 'manual_conductor' && effectiveTargetIds.length === 0
-                  ? 'Everyone in this chat sees shared messages as context. Pick a player or "Ask next player to reply" when ready.'
-                  : activeModeMeta.description}
-              </span>
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  disabled={importingFiles}
+                  onClick={() => {
+                    setAskNextOpen(false);
+                    setQueueMenuOpen(false);
+                    setAttachMenuOpen((p) => !p);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                    attachMenuOpen || room.attachedWorkspaceFiles.length > 0
+                      ? 'bg-blue-50 border-blue-300 text-blue-700 hover:bg-blue-100'
+                      : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                  }`}
+                  title="Attach workspace files, upload local files, or import a folder"
+                >
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>{importingFiles ? 'Adding…' : 'Attach'}</span>
+                  {room.attachedWorkspaceFiles.length > 0 && (
+                    <span className="font-mono text-[11px] tabular-nums">
+                      ({room.attachedWorkspaceFiles.length})
+                    </span>
+                  )}
+                </button>
+                <span className="text-[11px] text-slate-500 truncate hidden sm:inline">
+                  {room.mode === 'manual_conductor' && effectiveTargetIds.length === 0
+                    ? 'Everyone in this chat sees shared messages as context. Pick a player or "Ask next player to reply" when ready.'
+                    : activeModeMeta.description}
+                </span>
+              </div>
               <div className="flex items-center gap-2 shrink-0">
                 {room.mode !== 'manual_conductor' && effectiveTargetIds.length === 0 && (
                   <button
