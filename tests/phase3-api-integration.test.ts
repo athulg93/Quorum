@@ -191,24 +191,83 @@ describe('Phase 3 route-level API and SSE integration tests', () => {
           body: JSON.stringify({ name: 'Phase3 Tester', role: 'QA', adapterId: 'adapter_manual_relay', model: 'human-relay' }),
         });
         assert.equal(playerRes.status, 201);
-        const playerId = JSON.parse(playerRes.body).player.id as string;
+        const createdPlayer = JSON.parse(playerRes.body).player;
+        const playerId = createdPlayer.id as string;
+
+        const patchPlayerRes = await httpRequest({
+          port,
+          method: 'PATCH',
+          path: `/api/v1/players/${encodeURIComponent(playerId)}`,
+          headers: auth,
+          body: JSON.stringify({ name: 'Phase3 Tester Updated', role: 'Principal QA' }),
+        });
+        assert.equal(patchPlayerRes.status, 200);
+        assert.equal(JSON.parse(patchPlayerRes.body).player.name, 'Phase3 Tester Updated');
+
+        const playersReadback = await httpRequest({ port, path: '/api/v1/players', headers: auth });
+        assert.equal(playersReadback.status, 200);
+        const persistedPlayer = JSON.parse(playersReadback.body).players.find(
+          (p: { id: string }) => p.id === playerId
+        );
+        assert.equal(persistedPlayer?.name, 'Phase3 Tester Updated');
+        assert.equal(persistedPlayer?.role, 'Principal QA');
+
+        const assignedAgent = {
+          playerId,
+          name: persistedPlayer.name,
+          role: persistedPlayer.role,
+          adapterId: 'adapter_manual_relay',
+          model: 'human-relay',
+        };
 
         const roomARes = await httpRequest({
           port,
           method: 'POST',
           path: '/api/v1/rooms',
           headers: auth,
-          body: JSON.stringify({ title: 'P3 Room A', mode: 'manual_conductor', playerIds: [playerId] }),
+          body: JSON.stringify({ title: 'P3 Room A', mode: 'manual_conductor', agents: [assignedAgent] }),
         });
         assert.equal(roomARes.status, 201);
-        const roomAId = JSON.parse(roomARes.body).room.id as string;
+        const roomA = JSON.parse(roomARes.body).room;
+        const roomAId = roomA.id as string;
+        assert.equal(roomA.agents.length, 1);
+        assert.equal(roomA.agents[0].playerId, playerId);
+        assert.equal(roomA.agents[0].name, 'Phase3 Tester Updated');
+
+        const patchRoomRes = await httpRequest({
+          port,
+          method: 'PATCH',
+          path: `/api/v1/rooms/${encodeURIComponent(roomAId)}`,
+          headers: auth,
+          body: JSON.stringify({
+            title: 'P3 Room A Updated',
+            mode: 'sequential',
+            sharedContext: 'Updated integration context',
+          }),
+        });
+        assert.equal(patchRoomRes.status, 200);
+        const patchedRoom = JSON.parse(patchRoomRes.body).room;
+        assert.equal(patchedRoom.title, 'P3 Room A Updated');
+        assert.equal(patchedRoom.mode, 'sequential');
+        assert.equal(patchedRoom.sharedContext, 'Updated integration context');
+
+        const stateReadback = await httpRequest({ port, path: '/api/v1/state', headers: auth });
+        assert.equal(stateReadback.status, 200);
+        const persistedRoomA = JSON.parse(stateReadback.body).rooms.find(
+          (r: { id: string }) => r.id === roomAId
+        );
+        assert.equal(persistedRoomA?.title, 'P3 Room A Updated');
+        assert.equal(persistedRoomA?.mode, 'sequential');
+        assert.equal(persistedRoomA?.sharedContext, 'Updated integration context');
+        assert.equal(persistedRoomA?.agents?.length, 1);
+        assert.equal(persistedRoomA?.agents?.[0]?.playerId, playerId);
 
         const roomBRes = await httpRequest({
           port,
           method: 'POST',
           path: '/api/v1/rooms',
           headers: auth,
-          body: JSON.stringify({ title: 'P3 Room B', mode: 'manual_conductor', playerIds: [playerId] }),
+          body: JSON.stringify({ title: 'P3 Room B', mode: 'manual_conductor', agents: [assignedAgent] }),
         });
         assert.equal(roomBRes.status, 201);
         const roomBId = JSON.parse(roomBRes.body).room.id as string;
